@@ -14,10 +14,13 @@ distribution on the index so pip can fall back when no compatible wheel exists f
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from pathlib import Path
 from typing import Iterable
+from typing import List
+from typing import Optional
 
 from colorama import Fore
 from packaging.requirements import Requirement
@@ -28,9 +31,14 @@ from packaging.version import Version
 
 from _helper_functions import EXCLUDE_LIST_PATH
 from _helper_functions import SDIST_REQUIREMENTS_FILE
+from _helper_functions import parse_requirement_lines
 from _helper_functions import print_color
+from yaml_list_adapter import ExcludeRequirements
 from yaml_list_adapter import YAMLListAdapter
-from yaml_list_adapter import _platform_for_marker
+from yaml_list_adapter import is_excluded
+from yaml_list_adapter import load_exclude_rules
+from yaml_list_adapter import marker_environment
+from yaml_list_adapter import wholly_excluded_names
 
 # Platforms used in exclude_list.yaml (same names as get_current_platform()).
 SDIST_EVAL_PLATFORMS = (
@@ -126,6 +134,19 @@ def _version_buildable(assembled_req: Requirement, after_req: Requirement) -> bo
 
 
 def _load_supported_python_versions() -> list[str]:
+    configured = os.environ.get("SUPPORTED_PYTHON", "").strip()
+    if configured:
+        parsed_list: list[str] = []
+        try:
+            values = json.loads(configured)
+        except json.JSONDecodeError:
+            values = None
+        if isinstance(values, list):
+            parsed_list = [str(value).strip() for value in values if str(value).strip()]
+        else:
+            parsed_list = [value.strip() for value in configured.split(",") if value.strip()]
+        if parsed_list:
+            return parsed_list
     if _SUPPORTED_VERSIONS_JSON.is_file():
         data = json.loads(_SUPPORTED_VERSIONS_JSON.read_text(encoding="utf-8"))
         versions = data.get("supported_python")
@@ -135,8 +156,8 @@ def _load_supported_python_versions() -> list[str]:
 
 
 def _marker_env(platform: str, python_version: str) -> dict[str, str]:
-    sys_plat = _platform_for_marker(platform)
-    env: dict[str, str] = {"python_version": python_version}
+    env = marker_environment(platform, python_version)
+    sys_plat = env["sys_platform"]
 
     machine_by_platform = {
         "linux_x86_64": "x86_64",
@@ -207,7 +228,12 @@ def _can_build_wheel_on_platform(
     return False
 
 
-def compute_sdist_requirements(assembled: Iterable[Requirement]) -> set[Requirement]:
+def compute_sdist_requirements(
+    assembled: Iterable[Requirement],
+    *,
+    exclude_rules: Optional[ExcludeRequirements] = None,
+    python_versions: Optional[List[str]] = None,
+) -> set[Requirement]:
     """Return pinned requirements that need an sdist on the index.
 
     A package is included if, for **any** evaluated platform and supported Python version,
@@ -216,22 +242,45 @@ def compute_sdist_requirements(assembled: Iterable[Requirement]) -> set[Requirem
     from build_wheels import exclude_from_requirements
 
     assembled_set = set(assembled)
+    direct_rules = exclude_rules if exclude_rules is not None else load_exclude_rules(EXCLUDE_LIST_PATH)
     by_name: dict[str, list[Requirement]] = {}
     for req in assembled_set:
         by_name.setdefault(canonicalize_name(req.name), []).append(req)
     needing_names: set[str] = set()
-    python_versions = _load_supported_python_versions()
+    evaluated_pythons = python_versions if python_versions is not None else _load_supported_python_versions()
 
     for platform in SDIST_EVAL_PLATFORMS:
         exclude_reqs = YAMLListAdapter(EXCLUDE_LIST_PATH, exclude=True, current_platform=platform).requirements
         after = exclude_from_requirements(assembled_set, exclude_reqs, print_requirements=False)
+        check_direct_platform = platform in direct_rules.by_platform
         for name, assembled_reqs in by_name.items():
             if name in needing_names:
                 continue
-            for py_ver in python_versions:
+            for py_ver in evaluated_pythons:
                 applicable = [ar for ar in assembled_reqs if _requirement_applies_to_env(ar, platform, py_ver)]
                 if not applicable:
                     continue
+                exact_excluded = False
+                if check_direct_platform:
+                    for requirement in applicable:
+                        specs = list(requirement.specifier)
+                        if (
+                            len(specs) == 1
+                            and specs[0].operator == "=="
+                            and _safe_version(specs[0].version) is not None
+                        ):
+                            if is_excluded(
+                                requirement.name,
+                                specs[0].version,
+                                platform,
+                                py_ver,
+                                direct_rules,
+                            ):
+                                exact_excluded = True
+                                break
+                if exact_excluded:
+                    needing_names.add(name)
+                    break
                 if not all(_can_build_wheel_on_platform(ar, after, platform, py_ver) for ar in applicable):
                     needing_names.add(name)
                     break
@@ -267,8 +316,8 @@ def main() -> int:
             if not line or line.startswith("#"):
                 continue
             try:
-                assembled.add(Requirement(line))
-            except Exception:
+                assembled.update(parse_requirement_lines([line], source=str(path)))
+            except ValueError:
                 continue
     else:
         from build_wheels import assemble_requirements
@@ -280,7 +329,49 @@ def main() -> int:
         constraints = get_constraints_versions(branches)
         assembled = assemble_requirements(branches, constraints, make_txt_file=False)
 
-    reqs = compute_sdist_requirements(assembled)
+    idf_inputs_path = Path("idf_inputs.json")
+    if idf_inputs_path.is_file():
+        try:
+            idf_inputs = json.loads(idf_inputs_path.read_text(encoding="utf-8"))
+            branches_data = idf_inputs.get("branches") or []
+            if not isinstance(branches_data, list):
+                raise TypeError("branches must be a list")
+            for branch in branches_data:
+                assembled.update(
+                    parse_requirement_lines(
+                        branch.get("constraints") or [],
+                        source=f"{branch.get('branch', 'branch')} sdist constraints",
+                    )
+                )
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            raise SystemExit(f"Invalid IDF inputs file: {idf_inputs_path} ({exc})") from exc
+
+    resolved_pin_files = []
+    root_pin_file = Path("resolved_pins.txt")
+    if root_pin_file.is_file():
+        resolved_pin_files.append(root_pin_file)
+    resolved_pin_files.extend(sorted(Path("resolved-pins").rglob("*.txt")))
+    for resolved_pins in resolved_pin_files:
+        try:
+            assembled.update(
+                parse_requirement_lines(
+                    resolved_pins.read_text(encoding="utf-8").splitlines(),
+                    source=str(resolved_pins),
+                )
+            )
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Invalid resolved pins file: {resolved_pins} ({exc})") from exc
+
+    exclude_rules = load_exclude_rules(EXCLUDE_LIST_PATH)
+    blocked = wholly_excluded_names(exclude_rules)
+    assembled = {req for req in assembled if canonicalize_name(req.name) not in blocked}
+    python_versions = _load_supported_python_versions()
+
+    reqs = compute_sdist_requirements(
+        assembled,
+        exclude_rules=exclude_rules,
+        python_versions=python_versions,
+    )
     count = write_sdist_requirements_file(SDIST_REQUIREMENTS_FILE, reqs)
     print_color(f"Wrote {count} sdist requirement(s) to {SDIST_REQUIREMENTS_FILE}", Fore.GREEN)
     return 0

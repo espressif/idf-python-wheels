@@ -245,6 +245,13 @@ jobs:
           path: ./dependent_requirements.txt
           retention-days: 1
 
+      - name: Upload resolved pins for sdist aggregation
+        uses: actions/upload-artifact@v7
+        with:
+          name: resolved-pins-${{ matrix.arch }}
+          path: ./resolved_pins.txt
+          retention-days: 1
+
       - name: Upload IDF requirements bundle for sdist index
         if: matrix.os == 'Linux x86_64'
         uses: actions/upload-artifact@v7
@@ -254,6 +261,7 @@ jobs:
             requirements.txt
             sdist_requirements.txt
             idf_inputs.json
+            resolved_pins.txt
           retention-days: 1
 
 
@@ -317,6 +325,17 @@ jobs:
         with:
           name: idf-requirements-bundle
           path: .
+
+      - name: Download resolved pins from all platform builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: resolved-pins-*
+          path: ./resolved-pins
+
+      - name: Recompute sdist requirements from all platform pins
+        env:
+          SUPPORTED_PYTHON: ${{ needs.get-supported-versions.outputs.supported_python }}
+        run: python emit_sdist_requirements.py requirements.txt
 
       - name: Verify S3 sdists (PEP 503 fallback)
         run: python verify_s3_sdists.py ${{ secrets.DL_BUCKET }} sdist_requirements.txt --strict
