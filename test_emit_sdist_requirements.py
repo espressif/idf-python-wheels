@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sys
 import tempfile
 import unittest
 
@@ -14,6 +17,8 @@ from unittest.mock import patch
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+
+import emit_sdist_requirements as esr
 
 from emit_sdist_requirements import _marker_env
 from emit_sdist_requirements import _requirement_applies_to_env
@@ -176,6 +181,91 @@ class TestWriteSdistRequirementsFile(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("cffi>=1.15.0", text)
             self.assertIn("pygobject>=3.42.0", text)
+
+
+class TestEmitSdistMainAggregation(unittest.TestCase):
+    def test_loads_supported_python_from_env(self) -> None:
+        with patch.dict(os.environ, {"SUPPORTED_PYTHON": '["3.10", "3.13"]'}):
+            self.assertEqual(esr._load_supported_python_versions(), ["3.10", "3.13"])
+
+    def test_loads_scalar_and_empty_supported_python_from_env(self) -> None:
+        with patch.dict(os.environ, {"SUPPORTED_PYTHON": "3.14"}):
+            self.assertEqual(esr._load_supported_python_versions(), ["3.14"])
+        with patch.dict(os.environ, {"SUPPORTED_PYTHON": "[]"}):
+            versions = esr._load_supported_python_versions()
+            self.assertTrue(len(versions) > 0)
+
+    def test_wildcard_equality_pin_does_not_crash(self) -> None:
+        result = compute_sdist_requirements([_req("gdbgui==0.13.*")], python_versions=["3.11"])
+        self.assertIn("gdbgui", {canonicalize_name(req.name) for req in result})
+
+    def test_exact_pin_does_not_leak_armv7_exclusion_onto_generic_linux(self) -> None:
+        with patch("emit_sdist_requirements.SDIST_EVAL_PLATFORMS", ("linux",)):
+            result = compute_sdist_requirements([_req("cryptography==42.0.8")], python_versions=["3.8"])
+        self.assertEqual(result, set())
+
+    def test_main_aggregates_pins_and_constraints_without_wholly_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            req_file = tmp_path / "requirements.txt"
+            req_file.write_text("esptool\nrequests>=2.28.0\n", encoding="utf-8")
+            (tmp_path / "resolved_pins.txt").write_text("esptool==4.8.0\ndbus-python==1.3.2\n", encoding="utf-8")
+            pins_dir = tmp_path / "resolved-pins" / "resolved-pins-linux_arm64"
+            pins_dir.mkdir(parents=True)
+            (pins_dir / "resolved_pins.txt").write_text("cryptography==42.0.8\n", encoding="utf-8")
+            (tmp_path / "idf_inputs.json").write_text(
+                json.dumps({"branches": [{"branch": "release/v5.5", "constraints": ["urllib3<=2.0"]}]}),
+                encoding="utf-8",
+            )
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp_path)
+                with patch.object(sys, "argv", ["emit_sdist_requirements.py", str(req_file)]):
+                    with patch.object(esr, "EXCLUDE_LIST_PATH", str(old_cwd / "exclude_list.yaml")):
+                        self.assertEqual(esr.main(), 0)
+            finally:
+                os.chdir(old_cwd)
+
+            emitted = (tmp_path / "sdist_requirements.txt").read_text(encoding="utf-8").splitlines()
+            emitted_names = {canonicalize_name(_req(line).name) for line in emitted if line.strip()}
+            self.assertNotIn("esptool", emitted_names)
+            self.assertNotIn("requests", emitted_names)
+            self.assertNotIn("urllib3", emitted_names)
+            self.assertIn("dbus-python", emitted_names)
+            self.assertIn("cryptography", emitted_names)
+
+    def test_main_fails_fast_on_malformed_idf_inputs_or_resolved_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            req_file = tmp_path / "requirements.txt"
+            req_file.write_text("requests>=2.28.0\n", encoding="utf-8")
+            (tmp_path / "idf_inputs.json").write_text(
+                json.dumps({"branches": [{"branch": "release/v5.5", "constraints": ["not a valid === req ???"]}]}),
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp_path)
+                with patch.object(sys, "argv", ["emit_sdist_requirements.py", str(req_file)]):
+                    with self.assertRaisesRegex(SystemExit, "Invalid IDF inputs file"):
+                        esr.main()
+            finally:
+                os.chdir(old_cwd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            req_file = tmp_path / "requirements.txt"
+            req_file.write_text("requests>=2.28.0\n", encoding="utf-8")
+            (tmp_path / "resolved_pins.txt").write_text("not a valid === req ???\n", encoding="utf-8")
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp_path)
+                with patch.object(sys, "argv", ["emit_sdist_requirements.py", str(req_file)]):
+                    with self.assertRaisesRegex(SystemExit, "Invalid resolved pins file"):
+                        esr.main()
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

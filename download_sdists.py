@@ -15,22 +15,21 @@ import tempfile
 from pathlib import Path
 
 from colorama import Fore
-from packaging.requirements import InvalidRequirement
 from packaging.requirements import Requirement
 
 from _helper_functions import _requirement_for_pip_download
+from _helper_functions import parse_requirement_lines
 from _helper_functions import print_color
 
 DEFAULT_OUT = Path("downloaded_wheels")
 DEFAULT_INDEX = "https://pypi.org/simple"
 
 
-def _read_requirement_lines(requirements_file: Path) -> list[str]:
-    return [
-        ln.strip()
-        for ln in requirements_file.read_text(encoding="utf-8").splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-    ]
+def _read_requirement_lines(requirements_file: Path) -> list[Requirement]:
+    return parse_requirement_lines(
+        requirements_file.read_text(encoding="utf-8").splitlines(),
+        source=str(requirements_file),
+    )
 
 
 def _sdist_download_line(requirement_line: str) -> str:
@@ -39,9 +38,12 @@ def _sdist_download_line(requirement_line: str) -> str:
     if not line:
         return line
     try:
-        return _requirement_for_pip_download(Requirement(line))
-    except InvalidRequirement:
-        return line
+        requirements = parse_requirement_lines([line], source="sdist requirement")
+        if len(requirements) != 1:
+            raise ValueError("expected one requirement")
+        return _requirement_for_pip_download(requirements[0])
+    except ValueError as exc:
+        raise ValueError(f"Invalid sdist requirement: {line}") from exc
 
 
 def download_sdists(
@@ -51,22 +53,23 @@ def download_sdists(
 ) -> int:
     if not requirements_file.is_file():
         raise SystemExit(f"requirements file not found: {requirements_file}")
-    lines = _read_requirement_lines(requirements_file)
-    if not lines:
+    requirements = _read_requirement_lines(requirements_file)
+    if not requirements:
         print_color("No sdist requirements to download.", Fore.YELLOW)
         return 0
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    print_color(f"---------- DOWNLOAD SDISTS ({len(lines)} requirements) ----------")
+    print_color(f"---------- DOWNLOAD SDISTS ({len(requirements)} requirements) ----------")
 
     # Each line is an assembled IDF pin; merged branches can list conflicting pins for
     # the same project (e.g. esptool~=4.12.dev2 vs esptool>=5.3.0.dev0). Resolve and
     # download them one at a time so pip does not try to satisfy all pins together.
     failures: list[str] = []
-    for index, line in enumerate(lines, start=1):
-        download_line = _sdist_download_line(line)
-        print_color(f"[{index}/{len(lines)}] {line}", Fore.CYAN)
-        if download_line != line.strip():
+    for index, requirement in enumerate(requirements, start=1):
+        line = str(requirement)
+        download_line = _requirement_for_pip_download(requirement)
+        print_color(f"[{index}/{len(requirements)}] {line}", Fore.CYAN)
+        if download_line != line:
             print_color(f"  -> pip download as {download_line} (markers ignored for sdist)", Fore.YELLOW)
         with tempfile.NamedTemporaryFile(
             mode="w",
