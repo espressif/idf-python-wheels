@@ -8,57 +8,36 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
+import sys
 
 from pathlib import Path
+from typing import Dict
+from typing import List
+from typing import Set
+from typing import cast
 
 from colorama import Fore
+from packaging.markers import UndefinedComparison
+from packaging.markers import UndefinedEnvironmentName
+from packaging.markers import default_environment
 from packaging.requirements import InvalidRequirement
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from _helper_functions import armv7_force_no_binary_package
-from _helper_functions import armv7_pip_wheel_subprocess_env
-from _helper_functions import armv7_rebuild_instead_of_find_links_skip
-from _helper_functions import bounded_pin_without_find_links_skip
 from _helper_functions import filter_requirements_by_pypi_requires_python
-from _helper_functions import find_links_wheel_build_skip
-from _helper_functions import force_interpreter_skip_package
-from _helper_functions import get_cryptography_macos_intel_pip_wheel_args
 from _helper_functions import get_current_platform
-from _helper_functions import get_no_binary_args
-from _helper_functions import get_pip_wheel_extra_args
-from _helper_functions import is_linux_armv7_runner
-from _helper_functions import macos_intel_cryptography_rebuild_instead_of_find_links_skip
+from _helper_functions import parse_requirement_lines
 from _helper_functions import print_color
-from _helper_functions import pypi_requires_python_preflight_skip
-from _helper_functions import remove_find_links_wheels_for_package
+from build_wheels import _exact_version
+from build_wheels import _marker_applies
+from build_wheels import build_one
 from build_wheels import retain_exact_pins
+from idf_branch_resolve import branch_targets_current_interpreter
 from idf_branch_resolve import resolve_branch_subset
-from wheel_compat_policy import pip_wheel_or_mirror_success
-from wheel_compat_policy import prune_ci_macos_newer_than_pypi_mirror
-from wheel_compat_policy import run_pip_wheel
 from yaml_list_adapter import load_exclude_rules
+from yaml_list_adapter import marker_environment
 from yaml_list_adapter import wholly_excluded_names
-
-
-def _force_interpreter_no_binary_args(requirement_line: str) -> list[str]:
-    """Return pip --no-binary for this package so pip cannot reuse e.g. cp311-abi3 wheels on 3.13.
-
-    Never used on macOS: ``--no-binary`` would override ``--only-binary :all:`` and
-    sdist-compile a higher ``macosx_*`` tag (the psutil 7.2.2 SIGABRT path).
-    """
-    if platform.system() != "Linux":
-        return []
-    line = requirement_line.strip()
-    if not line:
-        return []
-    try:
-        req = Requirement(line)
-    except InvalidRequirement:
-        return []
-    if force_interpreter_skip_package(canonicalize_name(req.name)):
-        return []
-    return ["--no-binary", req.name]
 
 
 def _apply_force_interpreter_binary(cli_flag: bool) -> bool:
@@ -66,52 +45,265 @@ def _apply_force_interpreter_binary(cli_flag: bool) -> bool:
     return bool(cli_flag) and platform.system() == "Linux"
 
 
-def _pypi_preflight_skip_line(requirement_line: str) -> bool:
-    """Print and return True if this line should be skipped (PyPI Requires-Python)."""
-    try:
-        req = Requirement(requirement_line)
-    except InvalidRequirement:
-        return False
-    skip, reason = pypi_requires_python_preflight_skip(req)
-    if skip:
-        print_color(f"-- skip {requirement_line} ({reason})", Fore.YELLOW)
-    return skip
+_PYTHON_MARKER_VARIABLES = {"python_version", "python_full_version"}
 
 
-def _dependent_requirement_skip_line(requirement_line: str, *, force_interpreter: bool) -> bool:
-    """Return True if this dependent line should not run ``pip wheel``."""
-    if _pypi_preflight_skip_line(requirement_line):
+def _current_marker_environment() -> Dict[str, str]:
+    # packaging has no stubs here, so name the marker dict before returning it.
+    environment = cast(Dict[str, str], default_environment())
+    environment.update(
+        marker_environment(
+            get_current_platform(),
+            f"{sys.version_info.major}.{sys.version_info.minor}",
+        )
+    )
+    return environment
+
+
+def _matches_current_interpreter(requirement: Requirement) -> bool:
+    """Use the shared marker check against this platform and Python."""
+    if requirement.marker is None:
         return True
     try:
-        req = Requirement(requirement_line)
-    except InvalidRequirement:
+        return _marker_applies(requirement.marker, _current_marker_environment())
+    except (TypeError, UndefinedComparison, UndefinedEnvironmentName, ValueError):
         return False
-    # --force-interpreter-binary bypasses find-links skip so pip rebuilds for the current
-    # interpreter, except for packages where forced sdists are unreliable (cryptography, etc.).
-    # On ARMv7, piwheels wheels for native stacks are rebuilt in-lineage when find-links already
-    # has a matching wheel (obsolete pins like ``cryptography<43`` still skip).
-    if not force_interpreter or force_interpreter_skip_package(canonicalize_name(req.name)):
-        skip, reason = find_links_wheel_build_skip(req)
-        if skip and not armv7_rebuild_instead_of_find_links_skip(req.name, reason):
-            if macos_intel_cryptography_rebuild_instead_of_find_links_skip(req, reason):
-                print_color(
-                    f"-- rebuild {requirement_line} on macOS Intel ({reason}; newer PyPI sdist needed)",
-                    Fore.CYAN,
-                )
+
+
+def _marker_python_environments(markers) -> List[Dict[str, str]]:
+    """Return patch-aware environments for evaluating markers without flattening them."""
+    versions = {(f"{major}.{minor}", f"{major}.{minor}.0") for major in range(2, 5) for minor in range(0, 20)}
+
+    def visit(node) -> None:
+        if isinstance(node, (list, tuple)):
+            if isinstance(node, tuple) and len(node) == 3:
+                left, _operator, right = node
+                left_text = str(left)
+                right_text = str(right)
+                if left_text in _PYTHON_MARKER_VARIABLES:
+                    variable = left_text
+                    literal = right_text
+                elif right_text in _PYTHON_MARKER_VARIABLES:
+                    variable = right_text
+                    literal = left_text
+                else:
+                    variable = None
+                    literal = ""
+                if variable is not None:
+                    for value in re.findall(r"\d+(?:\.\d+){1,3}(?:a\d+|b\d+|rc\d+)?", literal):
+                        numeric = re.match(r"\d+(?:\.\d+){1,2}", value)
+                        if numeric is None:
+                            continue
+                        parts = [int(part) for part in numeric.group().split(".")]
+                        if len(parts) < 2:
+                            continue
+                        major, minor = parts[:2]
+                        if variable == "python_version":
+                            versions.add((f"{major}.{minor}", f"{major}.{minor}.0"))
+                            versions.add((f"{major}.{max(0, minor - 1)}", f"{major}.{max(0, minor - 1)}.0"))
+                            versions.add((f"{major}.{minor + 1}", f"{major}.{minor + 1}.0"))
+                            continue
+                        patch = parts[2] if len(parts) > 2 else 0
+                        full = value if len(parts) > 2 else f"{major}.{minor}.0"
+                        versions.add((f"{major}.{minor}", full))
+                        versions.add((f"{major}.{minor}", f"{major}.{minor}.{max(0, patch - 1)}"))
+                        versions.add((f"{major}.{minor}", f"{major}.{minor}.{patch + 1}"))
             else:
-                print_color(f"-- skip {requirement_line} ({reason})", Fore.YELLOW)
-                # Find-links skip never runs pip_wheel_or_mirror_success.
-                prune_ci_macos_newer_than_pypi_mirror()
-                return True
-    skip, reason = bounded_pin_without_find_links_skip(req)
-    if skip:
-        print_color(f"-- skip {requirement_line} ({reason})", Fore.YELLOW)
+                for item in node:
+                    visit(item)
+
+    for marker in markers:
+        if marker is not None:
+            visit(marker._markers)
+    environment = _current_marker_environment()
+    return [
+        {
+            **environment,
+            "python_version": python_version,
+            "python_full_version": python_full_version,
+        }
+        for python_version, python_full_version in versions
+    ]
+
+
+def _markers_can_overlap(first, second) -> bool:
+    """Return whether two markers can both apply on this platform."""
+    if first is None or second is None:
         return True
+    for candidate in _marker_python_environments([first, second]):
+        try:
+            if _marker_applies(first, candidate) and _marker_applies(second, candidate):
+                return True
+        except (TypeError, UndefinedComparison, UndefinedEnvironmentName, ValueError):
+            continue
     return False
 
 
-def _load_stage2_requirements(requirements_dir: str) -> list[str]:
-    """Resolve deferred requirements with the branch constraints when available."""
+def _python_version_only_mismatch(requirement: Requirement) -> bool:
+    """True when the marker fails now but this platform otherwise accepts it."""
+    if requirement.marker is None or _matches_current_interpreter(requirement):
+        return False
+    for candidate in _marker_python_environments([requirement.marker]):
+        try:
+            if _marker_applies(requirement.marker, candidate):
+                return True
+        except (TypeError, UndefinedComparison, UndefinedEnvironmentName, ValueError):
+            continue
+    return False
+
+
+def _targets_current_interpreter(branch: dict) -> bool:
+    return branch_targets_current_interpreter(str(branch.get("branch") or ""), branch.get("idf_major"))
+
+
+def _queue_applicable_requirement(resolve_by_branch: List[List[str]], index: int, candidate: Requirement) -> None:
+    if _matches_current_interpreter(candidate):
+        _append_unique(resolve_by_branch[index], str(candidate))
+
+
+def _branch_owns_deferred_pin(
+    requirement: Requirement,
+    version: str,
+    branch: dict,
+    branch_requirements: List[Requirement],
+    branch_constraints: List[Requirement],
+) -> bool:
+    """Match a deferred exact pin to its direct or constraint owner."""
+    name = canonicalize_name(requirement.name)
+    if any(canonicalize_name(candidate.name) == name for candidate in branch_requirements):
+        return True
+    return any(
+        canonicalize_name(constraint.name) == name
+        and constraint.specifier.contains(version, prereleases=True)
+        and (constraint.marker is None or _markers_can_overlap(constraint.marker, requirement.marker))
+        for constraint in branch_constraints
+    ) or bool(branch.get("external_dependency_group"))
+
+
+def _queue_branch_requirements(
+    resolve_by_branch: List[List[str]],
+    index: int,
+    branch_requirements: List[Requirement],
+) -> None:
+    """Re-solve all applicable roots so transitive deferred pins are included."""
+    for candidate in branch_requirements:
+        _queue_applicable_requirement(resolve_by_branch, index, candidate)
+
+
+def _append_unique(lines: List[str], line: str) -> None:
+    if line not in lines:
+        lines.append(line)
+
+
+def _resolve_deferred_lines(deferred: List[str], branches: List[dict], exclude_rules) -> List[str]:
+    """Keep matching exact pins and solve everything else on the branch that owns it.
+
+    A marker that fails for this platform is left for another job. An exact pin
+    whose marker fails only because of ``python_version`` is solved again from
+    the branch requirement that applies now. A constraint cap is not a build
+    root; the branch's own applicable requirement is solved instead. A line is
+    queued only where that exact requirement belongs, including an esptool
+    dependency on the esptool group.
+    """
+    requirements_by_branch = [
+        parse_requirement_lines(list(branch.get("requirements") or []), source=str(branch.get("branch") or "branch"))
+        for branch in branches
+    ]
+    constraints_by_branch = [
+        parse_requirement_lines(list(branch.get("constraints") or []), source=str(branch.get("branch") or "branch"))
+        for branch in branches
+    ]
+    pins: Set[Requirement] = set()
+    resolve_by_branch: List[List[str]] = [[] for _ in branches]
+
+    for line in deferred:
+        requirement = Requirement(line)
+        version = _exact_version(requirement)
+        owners = [
+            index
+            for index, candidates in enumerate(requirements_by_branch)
+            if version is not None
+            and _branch_owns_deferred_pin(
+                requirement,
+                version,
+                branches[index],
+                candidates,
+                constraints_by_branch[index],
+            )
+        ]
+        if version is not None:
+            if requirement.marker is not None and not _matches_current_interpreter(requirement):
+                if _python_version_only_mismatch(requirement):
+                    for index in owners:
+                        if _targets_current_interpreter(branches[index]):
+                            _queue_branch_requirements(resolve_by_branch, index, requirements_by_branch[index])
+                continue
+            if owners:
+                for index in owners:
+                    if _targets_current_interpreter(branches[index]):
+                        _queue_branch_requirements(resolve_by_branch, index, requirements_by_branch[index])
+                continue
+            pins.add(Requirement(f"{requirement.name}=={version}"))
+            continue
+
+        for index, candidates in enumerate(requirements_by_branch):
+            if not _targets_current_interpreter(branches[index]):
+                continue
+            for candidate in candidates:
+                if requirement == candidate:
+                    _queue_applicable_requirement(resolve_by_branch, index, candidate)
+
+        name = canonicalize_name(requirement.name)
+        for index, candidates in enumerate(constraints_by_branch):
+            if not any(requirement == candidate for candidate in candidates):
+                continue
+            if not _targets_current_interpreter(branches[index]):
+                continue
+            matching_requirements = [
+                candidate
+                for candidate in requirements_by_branch[index]
+                if canonicalize_name(candidate.name) == name and _matches_current_interpreter(candidate)
+            ]
+            if matching_requirements:
+                for candidate in matching_requirements:
+                    _queue_applicable_requirement(resolve_by_branch, index, candidate)
+            else:
+                _queue_branch_requirements(resolve_by_branch, index, requirements_by_branch[index])
+
+    solved: Set[Requirement] = set(pins)
+
+    def resolve_queued_branches() -> None:
+        for index, lines in enumerate(resolve_by_branch):
+            if lines:
+                solved.update(resolve_branch_subset([branches[index]], lines, exclude_rules, include_closure=True))
+
+    resolve_queued_branches()
+    buildable = retain_exact_pins(solved, exclude_rules, print_requirements=False)
+    buildable = filter_requirements_by_pypi_requires_python(buildable)
+    dropped_names = {
+        canonicalize_name(pin.name)
+        for pin in solved - buildable
+        if canonicalize_name(pin.name) not in wholly_excluded_names(exclude_rules)
+    }
+    if dropped_names:
+        for index, branch in enumerate(branches):
+            if _targets_current_interpreter(branch):
+                _queue_branch_requirements(resolve_by_branch, index, requirements_by_branch[index])
+        resolve_queued_branches()
+        buildable = retain_exact_pins(solved, exclude_rules, print_requirements=False)
+        buildable = filter_requirements_by_pypi_requires_python(buildable)
+
+    raw = sorted({str(pin) for pin in solved}, key=str.lower)
+    Path("resolved_pins.txt").write_text("\n".join(raw) + "\n", encoding="utf-8")
+    return sorted({str(pin) for pin in buildable}, key=str.lower)
+
+
+def _load_stage2_requirements(requirements_dir: str) -> List[str]:
+    """Resolve deferred requirements with the branch constraints when available.
+
+    A missing ``idf_inputs.json`` keeps the deferred lines only when
+    ``--require-idf-inputs`` is not set.
+    """
     requirements_path = Path(requirements_dir) / "dependent_requirements.txt"
     try:
         raw_lines = requirements_path.read_text(encoding="utf-8").splitlines()
@@ -120,18 +312,11 @@ def _load_stage2_requirements(requirements_dir: str) -> list[str]:
 
     exclude_rules = load_exclude_rules("exclude_list.yaml", current_platform=get_current_platform())
     blocked = wholly_excluded_names(exclude_rules)
-    deferred = []
-    for line in raw_lines:
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            requirement = Requirement(line)
-        except InvalidRequirement:
-            deferred.append(line)
-            continue
-        if canonicalize_name(requirement.name) not in blocked:
-            deferred.append(str(requirement))
+    try:
+        parsed = parse_requirement_lines(raw_lines, source=str(requirements_path))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    deferred = [str(requirement) for requirement in parsed if canonicalize_name(requirement.name) not in blocked]
 
     inputs_path = Path(requirements_dir) / "idf_inputs.json"
     if not inputs_path.is_file():
@@ -145,10 +330,37 @@ def _load_stage2_requirements(requirements_dir: str) -> list[str]:
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f"Invalid IDF inputs file: {inputs_path} ({exc})") from exc
 
-    pins = resolve_branch_subset(branches, deferred, exclude_rules)
-    pins = retain_exact_pins(pins, exclude_rules, print_requirements=False)
-    pins = filter_requirements_by_pypi_requires_python(pins)
-    return sorted({str(pin) for pin in pins}, key=str.lower)
+    return _resolve_deferred_lines(deferred, branches, exclude_rules)
+
+
+def _report_build(stats: dict) -> None:
+    print_color("---------- STATISTICS ----------")
+    print_color(f"Succeeded {stats['succeeded']} wheels", Fore.GREEN)
+    print_color(f"Failed {stats['failed']} wheels", Fore.RED)
+    if stats["skipped"]:
+        print_color(f"Skipped {stats['skipped']} wheels", Fore.YELLOW)
+
+    if args.ci_tests:
+        if stats["succeeded"] > 0 and stats["failed"] == 0:
+            raise SystemExit("CI: expected some builds to fail (excluded packages)")
+    elif stats["failed"] != 0:
+        raise SystemExit("One or more wheels failed to build")
+
+
+def _build_lines(lines, *, force_interpreter: bool, no_deps_for_exact_pins: bool) -> None:
+    stats = {"failed": 0, "succeeded": 0, "skipped": 0}
+    for requirement in lines or []:
+        requirement = requirement.strip()
+        if not requirement or requirement.startswith("#"):
+            continue
+        no_deps = False
+        if no_deps_for_exact_pins:
+            try:
+                no_deps = _exact_version(Requirement(requirement)) is not None
+            except InvalidRequirement:
+                no_deps = False
+        stats[build_one(requirement, force_interpreter=force_interpreter, no_deps=no_deps)] += 1
+    _report_build(stats)
 
 
 parser = argparse.ArgumentParser(description="Process build arguments.")
@@ -198,113 +410,16 @@ Path("downloaded_wheels").mkdir(exist_ok=True)
 requirements_dir = args.requirements_path
 in_requirements = args.requirements
 
-failed_wheels = 0
-succeeded_wheels = 0
-skipped_wheels = 0
-
 # Build wheels for requirements in file
 if requirements_dir:
-    requirements = _load_stage2_requirements(requirements_dir)
-
-    for requirement in requirements:
-        requirement = requirement.strip()
-        if not requirement or requirement.startswith("#"):
-            continue
-        force_interpreter = _apply_force_interpreter_binary(args.force_interpreter_binary)
-        if _dependent_requirement_skip_line(requirement, force_interpreter=force_interpreter):
-            skipped_wheels += 1
-            continue
-        try:
-            req_name = Requirement(requirement).name
-        except InvalidRequirement:
-            req_name = requirement
-        if is_linux_armv7_runner() and armv7_force_no_binary_package(req_name):
-            removed = remove_find_links_wheels_for_package(req_name)
-            if removed:
-                print_color(
-                    f"-- removed {removed} find-links wheel(s) for {req_name} (ARMv7 sdist rebuild)",
-                    Fore.YELLOW,
-                )
-        # Get no-binary args for packages that should be built from source
-        no_binary_args = get_no_binary_args(requirement)
-        crypto_intel_args = get_cryptography_macos_intel_pip_wheel_args(requirement)
-        extra_pip_args = get_pip_wheel_extra_args(requirement)
-        force_interpreter_args = _force_interpreter_no_binary_args(requirement) if force_interpreter else []
-
-        out = run_pip_wheel(
-            requirement,
-            no_binary_args + crypto_intel_args + extra_pip_args + force_interpreter_args,
-            env=armv7_pip_wheel_subprocess_env(requirement),
-        )
-
-        print(out.stdout.decode("utf-8", errors="replace"))
-        if out.stderr:
-            print_color(out.stderr.decode("utf-8", errors="replace"), Fore.RED)
-
-        if pip_wheel_or_mirror_success(requirement, out.returncode):
-            succeeded_wheels += 1
-        else:
-            failed_wheels += 1
-
-    print_color("---------- STATISTICS ----------")
-    print_color(f"Succeeded {succeeded_wheels} wheels", Fore.GREEN)
-    print_color(f"Failed {failed_wheels} wheels", Fore.RED)
-    if skipped_wheels:
-        print_color(f"Skipped {skipped_wheels} wheels", Fore.YELLOW)
-
-    if args.ci_tests:
-        if succeeded_wheels > 0 and failed_wheels == 0:
-            raise SystemExit("CI: expected some builds to fail (excluded packages)")
-    elif failed_wheels != 0:
-        raise SystemExit("One or more wheels failed to build")
-
-# Build wheels from passed requirements
+    _build_lines(
+        _load_stage2_requirements(requirements_dir),
+        force_interpreter=_apply_force_interpreter_binary(args.force_interpreter_binary),
+        no_deps_for_exact_pins=True,
+    )
 else:
-    force_interpreter = _apply_force_interpreter_binary(args.force_interpreter_binary)
-    for requirement in in_requirements:
-        if _dependent_requirement_skip_line(requirement, force_interpreter=force_interpreter):
-            skipped_wheels += 1
-            continue
-        try:
-            req_name = Requirement(requirement).name
-        except InvalidRequirement:
-            req_name = requirement
-        if is_linux_armv7_runner() and armv7_force_no_binary_package(req_name):
-            removed = remove_find_links_wheels_for_package(req_name)
-            if removed:
-                print_color(
-                    f"-- removed {removed} find-links wheel(s) for {req_name} (ARMv7 sdist rebuild)",
-                    Fore.YELLOW,
-                )
-        # Get no-binary args for packages that should be built from source
-        no_binary_args = get_no_binary_args(requirement)
-        crypto_intel_args = get_cryptography_macos_intel_pip_wheel_args(requirement)
-        extra_pip_args = get_pip_wheel_extra_args(requirement)
-        force_interpreter_args = _force_interpreter_no_binary_args(requirement) if force_interpreter else []
-
-        out = run_pip_wheel(
-            requirement,
-            no_binary_args + crypto_intel_args + extra_pip_args + force_interpreter_args,
-            env=armv7_pip_wheel_subprocess_env(requirement),
-        )
-
-        print(out.stdout.decode("utf-8", errors="replace"))
-        if out.stderr:
-            print_color(out.stderr.decode("utf-8", errors="replace"), Fore.RED)
-
-        if pip_wheel_or_mirror_success(requirement, out.returncode):
-            succeeded_wheels += 1
-        else:
-            failed_wheels += 1
-
-    print_color("---------- STATISTICS ----------")
-    print_color(f"Succeeded {succeeded_wheels} wheels", Fore.GREEN)
-    print_color(f"Failed {failed_wheels} wheels", Fore.RED)
-    if skipped_wheels:
-        print_color(f"Skipped {skipped_wheels} wheels", Fore.YELLOW)
-
-    if args.ci_tests:
-        if succeeded_wheels > 0 and failed_wheels == 0:
-            raise SystemExit("CI: expected some builds to fail (excluded packages)")
-    elif failed_wheels != 0:
-        raise SystemExit("One or more wheels failed to build")
+    _build_lines(
+        in_requirements,
+        force_interpreter=_apply_force_interpreter_binary(args.force_interpreter_binary),
+        no_deps_for_exact_pins=False,
+    )

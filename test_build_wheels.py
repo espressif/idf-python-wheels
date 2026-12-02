@@ -1165,6 +1165,23 @@ class TestRequirementsForOtherInterpreters(unittest.TestCase):
         self.assertIn('pkg<=2; python_version >= "99"', lines)
         self.assertNotIn("other<=4", lines)
 
+    def test_forwards_requirements_with_versioned_exclusions(self):
+        branches = [{"branch": "release/v5.5", "requirements": ["pkg"], "constraints": []}]
+        rules = ExcludeRequirements({Requirement("pkg==1.0")})
+        lines = requirements_for_other_interpreters(branches, rules)
+        self.assertIn("pkg", lines)
+
+    def test_forwards_marker_constraints_even_when_active(self):
+        branches = [
+            {
+                "branch": "release/v5.5",
+                "requirements": ["parent"],
+                "constraints": ['child<=2; python_version >= "3.0"'],
+            }
+        ]
+        lines = requirements_for_other_interpreters(branches)
+        self.assertIn('child<=2; python_version >= "3.0"', lines)
+
     def test_does_not_forward_wholly_excluded_packages(self):
         branches = [
             {
@@ -1226,7 +1243,30 @@ class TestRequirementsForOtherInterpreters(unittest.TestCase):
             result = resolve_branch_subset(branches, ["pkg"], ExcludeRequirements(set()))
         self.assertEqual(result, {Requirement("pkg==2")})
         self.assertEqual(captured[0][1], ["pkg<=2"])
-        self.assertEqual([item[2] for item in captured], ["release/v6.0"])
+        self.assertEqual(captured[1][1], [])
+        self.assertEqual([item[2] for item in captured], ["release/v6.0", "esptool"])
+
+    def test_subset_resolver_accepts_esptool_dependencies_alone(self):
+        captured = []
+
+        def fake_resolve(requirements, constraints, branch):
+            captured.append((requirements, constraints, branch))
+            return {Requirement("click==8.1"), Requirement("colorama==0.4")}
+
+        branches = [{"branch": "esptool", "requirements": ["click<9"], "constraints": []}]
+        with patch("idf_branch_resolve.branch_targets_current_interpreter", return_value=True), patch(
+            "idf_branch_resolve._resolve_lines", side_effect=fake_resolve
+        ):
+            result = resolve_branch_subset(
+                branches,
+                ["click<9"],
+                ExcludeRequirements(set()),
+                include_closure=True,
+            )
+        self.assertEqual(result, {Requirement("click==8.1"), Requirement("colorama==0.4")})
+        self.assertEqual(captured[0][2], "esptool")
+        self.assertEqual(captured[0][1], [])
+        self.assertNotIn(Requirement("esptool"), result)
 
 
 class TestDeferredPinPolicies(unittest.TestCase):
@@ -1393,7 +1433,13 @@ class TestConstraintDownloadAndCollect(unittest.TestCase):
         self.assertNotIn("esptool-dep>=1", branches[0]["requirements"])
         self.assertEqual(
             branches[2],
-            {"branch": "esptool", "idf_major": None, "requirements": ["esptool-dep>=1"], "constraints": []},
+            {
+                "branch": "esptool",
+                "idf_major": None,
+                "requirements": ["esptool-dep>=1"],
+                "constraints": [],
+                "external_dependency_group": True,
+            },
         )
         names = {req.name for req in requirements}
         self.assertIn("esp-idf-req", names)

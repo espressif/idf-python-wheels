@@ -32,6 +32,8 @@ from packaging.requirements import Requirement
 from packaging.utils import InvalidWheelFilename
 from packaging.utils import canonicalize_name
 from packaging.utils import parse_wheel_filename
+from packaging.version import InvalidVersion
+from packaging.version import Version
 
 from _helper_functions import armv7_force_no_binary_package
 from _helper_functions import armv7_pip_wheel_subprocess_env
@@ -61,6 +63,7 @@ from wheel_compat_policy import pip_wheel_or_mirror_success
 from wheel_compat_policy import prune_ci_macos_newer_than_pypi_mirror
 from wheel_compat_policy import run_pip_wheel
 from yaml_list_adapter import YAMLListAdapter
+from yaml_list_adapter import applicable_exclusion_rules
 from yaml_list_adapter import is_excluded
 from yaml_list_adapter import load_exclude_rules
 from yaml_list_adapter import wholly_excluded_names
@@ -286,7 +289,15 @@ def _with_esptool_group(branches: List[dict], esptool_lines: List[str]) -> List[
         for item in branches
     ]
     if esptool_lines and records:
-        records.append({"branch": "esptool", "idf_major": None, "requirements": list(esptool_lines), "constraints": []})
+        records.append(
+            {
+                "branch": "esptool",
+                "idf_major": None,
+                "requirements": list(esptool_lines),
+                "constraints": [],
+                "external_dependency_group": True,
+            }
+        )
     return records
 
 
@@ -402,11 +413,20 @@ def exclude_from_requirements(
 
 
 def _exact_version(requirement: Requirement) -> Optional[str]:
-    """Return the version of a ``name==version`` requirement."""
+    """Return the version of a concrete ``name==version`` requirement.
+
+    A PEP 440 wildcard such as ``==0.13.*`` is not a concrete pin. It has to be
+    solved to a real version before exclusion checks or ``--no-deps`` builds.
+    """
     specs = list(requirement.specifier)
-    if len(specs) == 1 and specs[0].operator == "==":
-        return str(specs[0].version)
-    return None
+    if len(specs) != 1 or specs[0].operator != "==":
+        return None
+    version = str(specs[0].version)
+    try:
+        Version(version)
+    except InvalidVersion:
+        return None
+    return version
 
 
 def _marker_applies(marker, env) -> bool:
@@ -642,6 +662,8 @@ def requirements_for_other_interpreters(
     A package excluded with no version or marker is not forwarded.
     """
     blocked = wholly_excluded_names(exclude_rules)
+    platform = get_current_platform()
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
     lines: Set[str] = set()
     for branch in branches:
         parsed = parse_requirement_lines(
@@ -653,25 +675,36 @@ def requirements_for_other_interpreters(
             lines.update(str(requirement) for requirement in parsed)
         else:
             for requirement in parsed:
-                if requirement.marker is None:
+                if requirement.marker is not None:
+                    try:
+                        applies = _marker_applies(requirement.marker, None)
+                    except (UndefinedComparison, UndefinedEnvironmentName):
+                        applies = False
+                    if not applies:
+                        lines.add(str(requirement))
+                        continue
+                applicable = applicable_exclusion_rules(
+                    requirement.name,
+                    platform,
+                    python_version,
+                    exclude_rules,
+                )
+                if not applicable:
                     continue
-                try:
-                    applies = _marker_applies(requirement.marker, None)
-                except (UndefinedComparison, UndefinedEnvironmentName):
-                    applies = False
-                if not applies:
+                version = _exact_version(requirement)
+                if version is None:
                     lines.add(str(requirement))
+                elif any(
+                    not rule.specifier or rule.specifier.contains(version, prereleases=True) for rule in applicable
+                ):
+                    lines.add(requirement.name)
         for constraint in parse_requirement_lines(
             branch.get("constraints", []),
             source=f"{branch['branch']} dependent constraints",
         ):
             if constraint.marker is None:
                 continue
-            try:
-                applies = _marker_applies(constraint.marker, None)
-            except (UndefinedComparison, UndefinedEnvironmentName):
-                applies = False
-            if not applies and canonicalize_name(constraint.name) not in blocked:
+            if canonicalize_name(constraint.name) not in blocked:
                 lines.add(str(constraint))
     return lines
 
