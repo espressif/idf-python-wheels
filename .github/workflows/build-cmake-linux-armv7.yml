@@ -12,33 +12,178 @@ on:
 
 jobs:
   build-cmake:
-    name: Build cmake for linux-armv7
-    runs-on:
-      - self-hosted
-      - ARM
-    container:
-      image: ghcr.io/espressif/github-esp-dockerfiles/pyenv_rust_powershell:v2
-      options: --privileged
+    name: Build cmake for linux-armv7 Bullseye
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_IMAGE: ghcr.io/espressif/github-esp-dockerfiles/idf-python-wheels-armv7l-legacy:v1
     steps:
+      - name: Set up QEMU for ARMv7
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: linux/arm/v7
+
       - name: Checkout repository
         uses: actions/checkout@v7
-      - name: Download and unpack cmake
-        shell: bash
+
+      - name: Build cmake in Bullseye Docker
+        env:
+          CMAKE_VERSION: ${{ inputs.cmake_version }}
         run: |
-          wget "https://github.com/Kitware/CMake/releases/download/v${{ inputs.cmake_version }}/cmake-${{ inputs.cmake_version }}.tar.gz"
-          tar -xf "cmake-${{ inputs.cmake_version }}.tar.gz"
-      - name: Build cmake
-        shell: bash
+          set -euo pipefail
+          mkdir -p "cmake-${CMAKE_VERSION}/cmake-build"
+          docker run --rm --platform linux/arm/v7 \
+            -v "$(pwd)/cmake-${CMAKE_VERSION}/cmake-build:/out" \
+            -e CMAKE_VERSION \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "$CMAKE_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              build_root="$(mktemp -d)"
+              cd "$build_root"
+
+              openssl_version=3.0.22
+              openssl_archive="openssl-${openssl_version}.tar.gz"
+              wget "https://github.com/openssl/openssl/releases/download/openssl-${openssl_version}/${openssl_archive}"
+              wget "https://github.com/openssl/openssl/releases/download/openssl-${openssl_version}/${openssl_archive}.sha256"
+              sha256sum -c "${openssl_archive}.sha256"
+              tar -xf "${openssl_archive}"
+              cd "openssl-${openssl_version}"
+              ./Configure linux-armv4 no-shared no-module no-tests \
+                --prefix=/opt/openssl-3 \
+                --openssldir=/etc/ssl \
+                --libdir=lib
+              make -j"$(nproc)"
+              make install_sw
+
+              cd "$build_root"
+              wget "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}.tar.gz"
+              tar -xf "cmake-${CMAKE_VERSION}.tar.gz"
+              cd "cmake-${CMAKE_VERSION}"
+              mkdir cmake-build
+              cd cmake-build
+              # Keep HTTPS support without a dependency on Bullseye libssl.so.1.1.
+              # Bookworm and newer do not ship that shared library.
+              export PKG_CONFIG_PATH=/opt/openssl-3/lib/pkgconfig
+              ../bootstrap --parallel="$(nproc)" -- \
+                -DBUILD_TESTING=OFF \
+                -DCMAKE_USE_OPENSSL=ON \
+                -DOPENSSL_USE_STATIC_LIBS=TRUE \
+                -DOPENSSL_ROOT_DIR=/opt/openssl-3
+              make -j"$(nproc)"
+              cpack -G TGZ
+
+              archive_name="cmake-${CMAKE_VERSION}-linux-armv7l.tar.gz"
+              # CMake before 4.5 still emits the capital-L Linux-armv7l name.
+              built=(cmake-"${CMAKE_VERSION}"-[Ll]inux-armv7l.tar.gz)
+              if [ "${built[0]}" != "$archive_name" ]; then
+                mv "${built[0]}" "$archive_name"
+              fi
+              test -f "$archive_name"
+              cp "$archive_name" "/out/$archive_name"
+              chown "${HOST_UID}:${HOST_GID}" "/out/$archive_name"
+            '
+
+      - name: Install-test cmake on ARMv7 Bullseye
+        env:
+          CMAKE_VERSION: ${{ inputs.cmake_version }}
         run: |
-          cd "cmake-${{ inputs.cmake_version }}"
-          mkdir cmake-build
-          cd cmake-build
-          ../bootstrap && make && make install
-      - name: Create packages
-        shell: bash
-        working-directory: 'cmake-${{ inputs.cmake_version }}/cmake-build'
-        run: cpack -G TGZ && cpack -G STGZ
+          set -euo pipefail
+          archive="cmake-${CMAKE_VERSION}/cmake-build/cmake-${CMAKE_VERSION}-linux-armv7l.tar.gz"
+          test -f "$archive"
+          docker run --rm --platform linux/arm/v7 \
+            -v "$(pwd)/cmake-${CMAKE_VERSION}/cmake-build:/packages:ro" \
+            -e CMAKE_VERSION \
+            "$CMAKE_IMAGE" \
+            bash -c '
+              set -euo pipefail
+              test "$(uname -m)" = armv7l
+              tar -xzf "/packages/cmake-${CMAKE_VERSION}-linux-armv7l.tar.gz" -C /opt
+              cmake_bin="$(find /opt -type f -path "*/bin/cmake" -print -quit)"
+              test -n "$cmake_bin"
+              test -x "$cmake_bin"
+
+              version_out="$("$cmake_bin" --version)"
+              printf "%s\n" "$version_out"
+              case "$version_out" in
+                "cmake version ${CMAKE_VERSION}"*) ;;
+                *)
+                  echo "unexpected cmake version" >&2
+                  exit 1
+                  ;;
+              esac
+
+              src="$(mktemp -d)"
+              printf "%s\n" \
+                "cmake_minimum_required(VERSION 3.16)" \
+                "project(hello C)" \
+                "add_executable(hello hello.c)" \
+                > "$src/CMakeLists.txt"
+              printf "%s\n" \
+                "#include <stdio.h>" \
+                "int main(void) {" \
+                "  puts(\"hello-armv7\");" \
+                "  return 0;" \
+                "}" \
+                > "$src/hello.c"
+              "$cmake_bin" -S "$src" -B "$src/build"
+              "$cmake_bin" --build "$src/build"
+              test "$("$src/build/hello")" = "hello-armv7"
+
+              https_script="$src/https-test.cmake"
+              printf "%s\n" \
+                "set(download_url \"https://raw.githubusercontent.com/Kitware/CMake/v${CMAKE_VERSION}/README.rst\")" \
+                "set(download_path \"${src}/cmake-readme.rst\")" \
+                "file(DOWNLOAD \"\${download_url}\" \"\${download_path}\" STATUS download_status TLS_VERIFY ON)" \
+                "list(GET download_status 0 download_code)" \
+                "if(NOT download_code EQUAL 0)" \
+                "  message(FATAL_ERROR \"HTTPS download failed: \${download_status}\")" \
+                "endif()" \
+                "file(SIZE \"\${download_path}\" download_size)" \
+                "if(download_size LESS 1)" \
+                "  message(FATAL_ERROR \"HTTPS download was empty\")" \
+                "endif()" \
+                > "$https_script"
+              "$cmake_bin" -P "$https_script"
+
+              dump="$(objdump -p "$cmake_bin")"
+              printf "%s\n" "$dump" | grep -E "NEEDED" || true
+              if printf "%s\n" "$dump" | grep -E "NEEDED[[:space:]]+.*lib(ssl|crypto)"; then
+                echo "packaged cmake links libssl or libcrypto" >&2
+                exit 1
+              fi
+              syms="$(objdump -T "$cmake_bin" | grep -oE "GLIBC_[0-9]+\\.[0-9]+(\\.[0-9]+)?" | sort -u)"
+              test -n "$syms"
+              printf "%s\n" "$syms"
+              while IFS= read -r sym; do
+                [ -n "$sym" ] || continue
+                ver="${sym#GLIBC_}"
+                major="${ver%%.*}"
+                rest="${ver#*.}"
+                minor="${rest%%.*}"
+                if [ "$rest" = "$minor" ]; then
+                  patch=0
+                else
+                  patch="${rest#*.}"
+                fi
+                if [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -gt 31 ]; } || { [ "$major" -eq 2 ] && [ "$minor" -eq 31 ] && [ "$patch" -gt 0 ]; }; then
+                  echo "packaged cmake requires ${sym}, newer than GLIBC_2.31" >&2
+                  exit 1
+                fi
+              done <<< "$syms"
+            '
+
+      - name: Upload cmake artifact
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cmake-${{ inputs.cmake_version }}-linux-armv7l
+          path: cmake-${{ inputs.cmake_version }}/cmake-build/cmake-${{ inputs.cmake_version }}-linux-armv7l.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
       - name: Upload cmake to s3
+        if: github.ref == 'refs/heads/main'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -48,8 +193,10 @@ jobs:
         shell: bash
         working-directory: 'cmake-${{ inputs.cmake_version }}/cmake-build'
         run: |
-          aws s3 cp --acl=public-read --no-progress "cmake-${{ inputs.cmake_version }}-Linux-armv7l.tar.gz" "s3://$AWS_BUCKET/dl/cmake/cmake-${{ inputs.cmake_version }}-Linux-armv7l.tar.gz"
+          aws s3 cp --acl=public-read --no-progress "cmake-${{ inputs.cmake_version }}-linux-armv7l.tar.gz" "s3://$AWS_BUCKET/dl/cmake/cmake-${{ inputs.cmake_version }}-linux-armv7l.tar.gz"
+
       - name: Drop AWS cache
+        if: github.ref == 'refs/heads/main'
         id: invalidate-index-cache
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
