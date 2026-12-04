@@ -111,7 +111,7 @@ def _report_violation(violations: dict[str, str], wheel: str, reason: str) -> No
     print(f"   {reason}")
 
 
-def main():
+def main() -> int:
     if len(sys.argv) < 4:
         raise SystemExit(
             "Usage: verify_s3_wheels.py <bucket_name> <oldest_supported_python> <supported_python_json>\n"

@@ -264,7 +264,7 @@ def _fully_excluded(requirement: Requirement, constraints: List[Requirement], ap
 def _constraints_without_excluded_pins(
     lines: List[str],
     branch: str,
-    exclude_rules: ExcludeRequirements | None,
+    exclude_rules: Optional[ExcludeRequirements],
 ) -> List[str]:
     """Drop caps that pin a version the exclude list rejects. Keep every other cap."""
     if exclude_rules is None:
@@ -294,7 +294,7 @@ def _constraints_without_excluded_pins(
 def _requirements_for_resolution(
     lines: List[str],
     branch: str,
-    exclude_rules: ExcludeRequirements | None,
+    exclude_rules: Optional[ExcludeRequirements],
     constraint_lines: Optional[List[str]] = None,
 ) -> List[str]:
     if exclude_rules is None:
@@ -323,7 +323,7 @@ def _requirements_for_resolution(
 
 def resolve_branches(
     branches: List[dict],
-    exclude_rules: ExcludeRequirements | None = None,
+    exclude_rules: Optional[ExcludeRequirements] = None,
 ) -> set:
     real_branches = [item for item in branches if _group_value(item, "branch") != "esptool"]
     if not real_branches:
@@ -375,23 +375,23 @@ def resolve_branches(
 def resolve_branch_subset(
     branches: List[dict],
     requirement_lines: List[str],
-    exclude_rules: ExcludeRequirements | None = None,
+    exclude_rules: Optional[ExcludeRequirements] = None,
+    *,
+    include_closure: bool = False,
 ) -> set:
-    """Resolve dependent requirements with each branch's own constraints.
+    """Resolve these lines with each branch's own constraints and exclusions.
 
-    Stage 1 already solved the complete branch closures. Later matrix jobs use
-    this smaller solve to reevaluate markers and ``Requires-Python``. Exact
-    Stage-1 pins and deferred marker-bearing lines are passed through by the
-    caller. The current interpreter still applies each branch's constraints
-    and exclusion rules before resolving.
+    The caller decides which lines still need a version and which branch owns
+    them. The result is the requested root pins unless ``include_closure`` is
+    set, in which case the pip closure is returned. Every passed group is
+    resolved, including the esptool dependency group.
     """
-    real_branches = [item for item in branches if _group_value(item, "branch") != "esptool"]
-    if not real_branches:
+    if not branches:
         raise SystemExit("No ESP-IDF branches were downloaded to resolve")
     requirements = sorted(set(requirement_lines))
     root_names = {canonicalize_name(Requirement(requirement).name) for requirement in requirements}
     groups = []
-    for item in real_branches:
+    for item in branches:
         branch = _group_value(item, "branch")
         if not branch_targets_current_interpreter(branch, _group_value(item, "idf_major")):
             continue
@@ -422,4 +422,7 @@ def resolve_branch_subset(
         raise SystemExit(
             f"No ESP-IDF branch could be resolved on Python {sys.version_info.major}.{sys.version_info.minor}"
         )
-    return {pin for pin in union_pin_sets(groups) if canonicalize_name(pin.name) in root_names}
+    pins = union_pin_sets(groups)
+    if include_closure:
+        return pins
+    return {pin for pin in pins if canonicalize_name(pin.name) in root_names}
