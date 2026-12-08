@@ -252,7 +252,7 @@ def compute_sdist_requirements(
     for platform in SDIST_EVAL_PLATFORMS:
         exclude_reqs = YAMLListAdapter(EXCLUDE_LIST_PATH, exclude=True, current_platform=platform).requirements
         after = exclude_from_requirements(assembled_set, exclude_reqs, print_requirements=False)
-        check_direct_platform = platform in direct_rules.by_platform
+        check_direct_platform = not direct_rules.by_platform or platform in direct_rules.by_platform
         for name, assembled_reqs in by_name.items():
             if name in needing_names:
                 continue

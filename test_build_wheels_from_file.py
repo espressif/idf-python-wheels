@@ -502,6 +502,29 @@ class TestStage2RequirementLoading(unittest.TestCase):
 
         self.assertEqual([Requirement(line) for line in result], [Requirement("requests>=2.0,<3.0")])
 
+    def test_force_interpreter_applies_only_to_deferred_packages(self) -> None:
+        seen = []
+
+        def fake_build_one(requirement, *, force_interpreter=False, no_deps=False):
+            seen.append((requirement, force_interpreter, no_deps))
+            return "succeeded"
+
+        with patch.object(bwf, "build_one", side_effect=fake_build_one):
+            bwf._build_lines(
+                ["wrapt==1.17.3", "urllib3==2.8.0"],
+                force_interpreter=True,
+                no_deps_for_exact_pins=True,
+                force_interpreter_packages={"wrapt"},
+            )
+
+        self.assertEqual(
+            seen,
+            [
+                ("wrapt==1.17.3", True, True),
+                ("urllib3==2.8.0", False, True),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

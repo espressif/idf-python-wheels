@@ -47,9 +47,9 @@
 - package_name: 'pygobject'
   platform: ['linux_armv7']
 
-# gevent==1.5.0 can not be build with Python > 3.8 on Windows
+# gevent<2.0 (1.4.0, 1.5.0) can not be built with Python > 3.8 on Windows (Cython long type error)
 - package_name: 'gevent'
-  version: '==1.5.0'
+  version: '<2.0'
   platform: ['win32']
   python: '>3.8'
 
@@ -96,38 +96,32 @@
 # Esptool wheels many times are faulty. Mostly because it installs "esptool.py" which collides with the package name.
 - package_name: 'esptool'
 
-# pytest-embedded-xxx is not supported by some older Pythons
+# pytest-embedded-xxx >=2.0.0 requires Python >=3.10 (1.19.0 still supports Python >=3.7)
 # https://pypi.org/project/pytest-embedded-idf/#history
 - package_name: 'pytest-embedded-idf'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-jtag'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-qemu'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-serial-esp'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 
-# windows_curses does not support Python 3.14
+# windows-curses 2.4.2 publishes cp314 wheels. Python 3.15 has no wheel and no sdist.
 # https://pypi.org/project/windows-curses/
-# https://github.com/zephyrproject-rtos/windows-curses/issues/76
 - package_name: 'windows_curses'
   platform: ['win32']
-  python: '>=3.14'
+  python: '>=3.15'
 
 # pydantic_core supports Python 3.14 from version >= 2.35.0 (pyo3 compatibility)
 # https://pypi.org/project/pydantic_core/#history
 - package_name: 'pydantic_core'
   version: '<2.35.0'
   python: '>=3.14'
-
-# pydantic_core: maturin sdist on CPython 3.14 + macOS/Windows fails in CI (PyO3 limited API); Linux 3.14 still built
-- package_name: 'pydantic_core'
-  platform: ['darwin', 'win32']
-  python: '==3.14'
 
 # rpds_py supports Python 3.14 from version >= 0.26.0 (pyo3 compatibility)
 # https://pypi.org/project/rpds-py/#history
@@ -156,3 +150,20 @@
 # https://pypi.org/project/mcp/
 - package_name: 'mcp'
   python: ['==3.8', '==3.9']
+
+# tree-sitter 0.22.0 and tree-sitter-c 0.21.4 have no linux_armv7l wheel.
+# Their sdists fail to compile on ARMv7 CPython 3.9 (parser.h / Python.h).
+- package_name: 'tree-sitter'
+  version: '==0.22.0'
+  platform: ['linux_armv7']
+  python: '==3.9'
+- package_name: 'tree-sitter-c'
+  version: '==0.21.4'
+  platform: ['linux_armv7']
+  python: '==3.9'
+
+# windows-curses 2.4.2 ships only cp313/cp314 wheels and no sdist, and every
+# esp-idf-kconfig release depends on it on Windows. Python 3.15 cannot resolve it.
+- package_name: 'esp-idf-kconfig'
+  platform: ['win32']
+  python: '>=3.15'

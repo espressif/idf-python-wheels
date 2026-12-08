@@ -25,6 +25,7 @@ from emit_sdist_requirements import _requirement_applies_to_env
 from emit_sdist_requirements import _version_buildable
 from emit_sdist_requirements import compute_sdist_requirements
 from emit_sdist_requirements import write_sdist_requirements_file
+from yaml_list_adapter import ExcludeRequirements
 
 
 def _req(line: str) -> Requirement:
@@ -266,6 +267,12 @@ class TestEmitSdistMainAggregation(unittest.TestCase):
                         esr.main()
             finally:
                 os.chdir(old_cwd)
+
+    def test_global_exclude_rules_without_by_platform_are_evaluated(self) -> None:
+        assembled = {_req("requests==2.32.0")}
+        rules = ExcludeRequirements({_req("requests")})
+        result = compute_sdist_requirements(assembled, exclude_rules=rules)
+        self.assertEqual(result, assembled)
 
 
 if __name__ == "__main__":

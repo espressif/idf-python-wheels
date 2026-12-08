@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Dict
 from typing import List
+from typing import Optional
 from typing import Set
 from typing import cast
 
@@ -347,19 +348,44 @@ def _report_build(stats: dict) -> None:
         raise SystemExit("One or more wheels failed to build")
 
 
-def _build_lines(lines, *, force_interpreter: bool, no_deps_for_exact_pins: bool) -> None:
+def _deferred_package_names(requirements_dir: str) -> Set[str]:
+    """Return canonical package names originally listed in ``dependent_requirements.txt``."""
+    requirements_path = Path(requirements_dir) / "dependent_requirements.txt"
+    if not requirements_path.is_file():
+        return set()
+    try:
+        parsed = parse_requirement_lines(
+            requirements_path.read_text(encoding="utf-8").splitlines(),
+            source=str(requirements_path),
+        )
+    except ValueError:
+        return set()
+    return {canonicalize_name(requirement.name) for requirement in parsed}
+
+
+def _build_lines(
+    lines,
+    *,
+    force_interpreter: bool,
+    no_deps_for_exact_pins: bool,
+    force_interpreter_packages: Optional[Set[str]] = None,
+) -> None:
     stats = {"failed": 0, "succeeded": 0, "skipped": 0}
     for requirement in lines or []:
         requirement = requirement.strip()
         if not requirement or requirement.startswith("#"):
             continue
         no_deps = False
-        if no_deps_for_exact_pins:
-            try:
-                no_deps = _exact_version(Requirement(requirement)) is not None
-            except InvalidRequirement:
-                no_deps = False
-        stats[build_one(requirement, force_interpreter=force_interpreter, no_deps=no_deps)] += 1
+        apply_force = force_interpreter
+        try:
+            parsed_req = Requirement(requirement)
+        except InvalidRequirement:
+            parsed_req = None
+        if no_deps_for_exact_pins and parsed_req is not None:
+            no_deps = _exact_version(parsed_req) is not None
+        if apply_force and force_interpreter_packages is not None:
+            apply_force = parsed_req is not None and canonicalize_name(parsed_req.name) in force_interpreter_packages
+        stats[build_one(requirement, force_interpreter=apply_force, no_deps=no_deps)] += 1
     _report_build(stats)
 
 
@@ -416,6 +442,7 @@ if requirements_dir:
         _load_stage2_requirements(requirements_dir),
         force_interpreter=_apply_force_interpreter_binary(args.force_interpreter_binary),
         no_deps_for_exact_pins=True,
+        force_interpreter_packages=_deferred_package_names(requirements_dir),
     )
 else:
     _build_lines(

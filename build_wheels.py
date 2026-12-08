@@ -52,6 +52,7 @@ from _helper_functions import macos_intel_cryptography_rebuild_instead_of_find_l
 from _helper_functions import merge_requirements
 from _helper_functions import parse_requirement_lines
 from _helper_functions import print_color
+from _helper_functions import pypi_pinned_release_is_pure_python
 from _helper_functions import pypi_requires_python_preflight_skip
 from _helper_functions import remove_find_links_wheels_for_package
 from emit_sdist_requirements import SDIST_REQUIREMENTS_FILE
@@ -59,6 +60,7 @@ from emit_sdist_requirements import compute_sdist_requirements
 from emit_sdist_requirements import write_sdist_requirements_file
 from idf_branch_resolve import branch_targets_current_interpreter
 from idf_branch_resolve import resolve_branches
+from wheel_compat_policy import mirror_pypi_manylinux228_wheel
 from wheel_compat_policy import pip_wheel_or_mirror_success
 from wheel_compat_policy import prune_ci_macos_newer_than_pypi_mirror
 from wheel_compat_policy import run_pip_wheel
@@ -498,6 +500,16 @@ def _force_interpreter_no_binary_args(requirement: Requirement, force_interprete
         return []
     if force_interpreter_skip_package(canonicalize_name(requirement.name)):
         return []
+    # abi3 / older cp wheels are the reason to rebuild. A pure-Python release is already
+    # the right artifact for this interpreter, and its sdist often needs a backend that
+    # ``--no-build-isolation`` does not have installed.
+    version = _exact_version(requirement)
+    if version and pypi_pinned_release_is_pure_python(requirement.name, version):
+        print_color(
+            f"-- keep PyPI wheel for {requirement.name}=={version} (pure Python release)",
+            Fore.YELLOW,
+        )
+        return []
     return ["--no-binary", requirement.name]
 
 
@@ -546,6 +558,12 @@ def build_one(requirement_line: str, *, force_interpreter: bool = False, no_deps
                 Fore.YELLOW,
             )
 
+    # A PyPI manylinux wheel for an older glibc is the published artifact. Downloading it
+    # first skips the Ubuntu source build whose linux_/manylinux_2_34 wheel would be discarded.
+    if mirror_pypi_manylinux228_wheel(str(requirement)):
+        prune_ci_macos_newer_than_pypi_mirror()
+        return "succeeded"
+
     extra = (
         get_no_binary_args(requirement)
         + get_cryptography_macos_intel_pip_wheel_args(str(requirement))
@@ -558,7 +576,8 @@ def build_one(requirement_line: str, *, force_interpreter: bool = False, no_deps
     print(out.stdout.decode("utf-8", errors="replace"))
     if out.stderr:
         print_color(out.stderr.decode("utf-8", errors="replace"), Fore.RED)
-    return "succeeded" if pip_wheel_or_mirror_success(str(requirement), out.returncode) else "failed"
+    # The mirror was already attempted. Do not download the same wheel again after the build.
+    return "succeeded" if pip_wheel_or_mirror_success(str(requirement), out.returncode, mirror=False) else "failed"
 
 
 def build_wheels(requirements: set, no_deps: bool = False) -> dict:

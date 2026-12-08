@@ -115,6 +115,8 @@ This would mean: "From assembled **main requirements** exclude `pyserial` with v
 
 From the example above is clear that the `platform` could be left out (because all main platforms are specified) so the options `platform` or `version` or `python` are optional, one of them or both can be not specified and the key can be erased. When only `package_name` is given the package will be excluded from **main requirements**.
 
+Whole-package exclusions remove direct resolver inputs and wheel builds, but retain ESP-IDF constraints for transitive dependencies. For example, esptool is not built as a wheel, but if esp-coredump requires it, the branch's esptool constraint still applies. Versioned exclusions can relax constraints that allow only excluded versions.
+
 ### PyPI `Requires-Python` preflight
 
 Before running `pip wheel`, the build scripts can query the [PyPI JSON API](https://docs.pypi.org/api/json/) so that **no release** matching the requirement’s **version specifier** (including `==`, `~=`, and ranges such as `>=x,<y`) is installable on the **current interpreter** according to each candidate release’s **`Requires-Python`** metadata. In that case the requirement is **skipped** (with a log line) instead of invoking pip, which avoids noisy failures such as “No matching distribution found” when pip hides incompatible versions.
