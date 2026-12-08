@@ -58,6 +58,9 @@ class TestNativeImportGuard(unittest.TestCase):
         self.assertLess(code.index("_rust"), code.index("_openssl"))
         self.assertIn("from cryptography import x509", code)
         self.assertIn("cryptography import OK", code)
+        # --no-deps installs omit cryptography's typing-extensions dependency on Python < 3.11.
+        self.assertIn("typing-extensions", code)
+        self.assertLess(code.index("typing-extensions"), code.index("from cryptography import x509"))
 
     def test_loads_psutil(self) -> None:
         guarded = native_import_guard_by_name()
@@ -138,6 +141,18 @@ class TestNativeImportGuard(unittest.TestCase):
             with zipfile.ZipFile(wheel, "w") as zf:
                 zf.writestr("greenlet-3.1.0.dist-info/top_level.txt", "_greenlet\ngreenlet\n")
             self.assertEqual(default_native_import_statements(wheel), ("import greenlet",))
+
+    def test_pywin32_probes_modules_instead_of_first_top_level_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wheel = _write_wheel(
+                tmp,
+                "pywin32-312-cp315-cp315-win_amd64.whl",
+                top_level="PyISAPI_loader\n_win32sysloader\npythoncom\npywintypes\nwin32api\n",
+            )
+            self.assertEqual(
+                resolve_native_import_statements(wheel, config=load_native_import_guard(), current_platform="windows"),
+                ("import pywintypes", "import win32api"),
+            )
 
     def test_resolve_custom_imports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

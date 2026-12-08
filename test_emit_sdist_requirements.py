@@ -25,6 +25,7 @@ from emit_sdist_requirements import _requirement_applies_to_env
 from emit_sdist_requirements import _version_buildable
 from emit_sdist_requirements import compute_sdist_requirements
 from emit_sdist_requirements import write_sdist_requirements_file
+from yaml_list_adapter import ExcludeRequirements
 
 
 def _req(line: str) -> Requirement:
@@ -172,6 +173,30 @@ class TestComputeSdistRequirements(unittest.TestCase):
         self.assertFalse(_requirement_applies_to_env(req, "linux_x86_64", "3.11"))
 
 
+class TestDropWheelOnlyReleases(unittest.TestCase):
+    def test_drops_exact_pin_without_pypi_sdist_and_keeps_others(self) -> None:
+        releases = {
+            ("windows-curses", "2.4.2"): [{"packagetype": "bdist_wheel"}],
+            ("gdbgui", "0.13.2.0"): [{"packagetype": "bdist_wheel"}, {"packagetype": "sdist"}],
+        }
+        with patch(
+            "_helper_functions.pypi_release_files",
+            side_effect=lambda name, version: releases.get((name, version)),
+        ):
+            kept = esr.drop_wheel_only_releases(
+                [
+                    _req('windows-curses==2.4.2; sys_platform == "win32"'),
+                    _req("gdbgui==0.13.2.0"),
+                    _req("unknown==1.0"),
+                    _req("ranged>=1"),
+                ]
+            )
+        self.assertEqual(
+            {str(req) for req in kept},
+            {"gdbgui==0.13.2.0", "unknown==1.0", "ranged>=1"},
+        )
+
+
 class TestWriteSdistRequirementsFile(unittest.TestCase):
     def test_writes_sorted_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,7 +247,9 @@ class TestEmitSdistMainAggregation(unittest.TestCase):
             try:
                 os.chdir(tmp_path)
                 with patch.object(sys, "argv", ["emit_sdist_requirements.py", str(req_file)]):
-                    with patch.object(esr, "EXCLUDE_LIST_PATH", str(old_cwd / "exclude_list.yaml")):
+                    with patch.object(esr, "EXCLUDE_LIST_PATH", str(old_cwd / "exclude_list.yaml")), patch.object(
+                        esr, "pypi_release_is_wheel_only", return_value=False
+                    ):
                         self.assertEqual(esr.main(), 0)
             finally:
                 os.chdir(old_cwd)
@@ -266,6 +293,12 @@ class TestEmitSdistMainAggregation(unittest.TestCase):
                         esr.main()
             finally:
                 os.chdir(old_cwd)
+
+    def test_global_exclude_rules_without_by_platform_are_evaluated(self) -> None:
+        assembled = {_req("requests==2.32.0")}
+        rules = ExcludeRequirements({_req("requests")})
+        result = compute_sdist_requirements(assembled, exclude_rules=rules)
+        self.assertEqual(result, assembled)
 
 
 if __name__ == "__main__":

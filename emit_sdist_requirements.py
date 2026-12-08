@@ -33,6 +33,7 @@ from _helper_functions import EXCLUDE_LIST_PATH
 from _helper_functions import SDIST_REQUIREMENTS_FILE
 from _helper_functions import parse_requirement_lines
 from _helper_functions import print_color
+from _helper_functions import pypi_release_is_wheel_only
 from yaml_list_adapter import ExcludeRequirements
 from yaml_list_adapter import YAMLListAdapter
 from yaml_list_adapter import is_excluded
@@ -252,7 +253,7 @@ def compute_sdist_requirements(
     for platform in SDIST_EVAL_PLATFORMS:
         exclude_reqs = YAMLListAdapter(EXCLUDE_LIST_PATH, exclude=True, current_platform=platform).requirements
         after = exclude_from_requirements(assembled_set, exclude_reqs, print_requirements=False)
-        check_direct_platform = platform in direct_rules.by_platform
+        check_direct_platform = not direct_rules.by_platform or platform in direct_rules.by_platform
         for name, assembled_reqs in by_name.items():
             if name in needing_names:
                 continue
@@ -286,6 +287,23 @@ def compute_sdist_requirements(
                     break
 
     return {req for name in needing_names for req in by_name[name]}
+
+
+def drop_wheel_only_releases(requirements: Iterable[Requirement]) -> set[Requirement]:
+    """Remove exact pins whose PyPI release has no source distribution.
+
+    The sdist fallback can only publish what PyPI has; ``download_sdists.py`` would fail on
+    a wheel-only release (e.g. windows-curses 2.4.2) and block the upload.
+    """
+    kept: set[Requirement] = set()
+    for req in requirements:
+        specs = list(req.specifier)
+        if len(specs) == 1 and specs[0].operator == "==" and "*" not in specs[0].version:
+            if pypi_release_is_wheel_only(req.name, specs[0].version):
+                print_color(f"-- no sdist on PyPI for {req}; not adding it to the sdist index", Fore.YELLOW)
+                continue
+        kept.add(req)
+    return kept
 
 
 def write_sdist_requirements_file(
@@ -367,10 +385,12 @@ def main() -> int:
     assembled = {req for req in assembled if canonicalize_name(req.name) not in blocked}
     python_versions = _load_supported_python_versions()
 
-    reqs = compute_sdist_requirements(
-        assembled,
-        exclude_rules=exclude_rules,
-        python_versions=python_versions,
+    reqs = drop_wheel_only_releases(
+        compute_sdist_requirements(
+            assembled,
+            exclude_rules=exclude_rules,
+            python_versions=python_versions,
+        )
     )
     count = write_sdist_requirements_file(SDIST_REQUIREMENTS_FILE, reqs)
     print_color(f"Wrote {count} sdist requirement(s) to {SDIST_REQUIREMENTS_FILE}", Fore.GREEN)

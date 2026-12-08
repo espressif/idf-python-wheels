@@ -20,6 +20,7 @@ from typing import Any
 from typing import List
 from typing import Optional
 from typing import Set
+from typing import Tuple
 
 from colorama import Fore
 from packaging.markers import UndefinedComparison
@@ -27,6 +28,8 @@ from packaging.markers import UndefinedEnvironmentName
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion
+from packaging.version import Version
 
 from _helper_functions import canonical_requirement_lines
 from _helper_functions import get_current_platform
@@ -257,8 +260,113 @@ def _fully_excluded(requirement: Requirement, constraints: List[Requirement], ap
     """True when this environment allows no version of the requirement."""
     if any(not rule.specifier for rule in applicable):
         return True
-    version = _exact_version(_effective_specifier(requirement, constraints))
-    return version is not None and _version_is_excluded(version, applicable)
+    effective = _effective_specifier(requirement, constraints)
+    version = _exact_version(effective)
+    if version is not None and _version_is_excluded(version, applicable):
+        return True
+    # Several caps (``==0.13.2.0`` and ``<=0.13.2.0``) are not one exact pin, but can still
+    # allow only excluded versions. Keeping the input then lets pip pick an unvetted release.
+    return _constraint_fully_excluded(effective, applicable)
+
+
+def _release_key(version: Version, width: int) -> tuple:
+    """Epoch and zero-padded release, the primary PEP 440 ordering key."""
+    return (version.epoch, *version.release, *([0] * (width - len(version.release))))
+
+
+def _release_cmp(left: Version, right: Version) -> int:
+    width = max(len(left.release), len(right.release))
+    a, b = _release_key(left, width), _release_key(right, width)
+    return (a > b) - (a < b)
+
+
+def _compatible_upper(version: Version) -> Version:
+    """``~=1.4.5`` is ``>=1.4.5, ==1.4.*``; the second part is ``<1.5``."""
+    prefix = list(version.release[:-1]) or [version.release[0]]
+    prefix[-1] += 1
+    epoch = f"{version.epoch}!" if version.epoch else ""
+    return Version(epoch + ".".join(str(part) for part in prefix))
+
+
+Bound = Tuple[str, Version]
+
+
+def _single_bounds(specifier, *, allow_not_equal: bool) -> Optional[List[Bound]]:
+    """Rewrite a specifier as one-sided bounds, or None when it cannot be bounded.
+
+    In a cap, ``!=`` only shrinks the allowed set, so dropping it is safe. In an
+    exclusion it is kept as ``("!=", version)`` for the caller to handle.
+    """
+    bounds: List[Bound] = []
+    for item in specifier:
+        operator, raw = item.operator, item.version
+        if operator == "===" or raw.endswith(".*"):
+            return None
+        try:
+            version = Version(raw)
+        except InvalidVersion:
+            return None
+        if operator == "!=":
+            if allow_not_equal:
+                bounds.append(("!=", version))
+        elif operator == "~=":
+            bounds.extend([(">=", version), ("<", _compatible_upper(version))])
+        elif operator == "==":
+            bounds.extend([(">=", version), ("<=", version)])
+        else:
+            bounds.append((operator, version))
+    return bounds
+
+
+def _bound_implies(cap: Bound, required: Bound) -> bool:
+    """True when every version allowed by the cap bound satisfies the required bound.
+
+    ``<X`` rejects pre-releases of X and ``>X`` rejects post/local releases of X, so a
+    strict bound is implied only by the same bound or by one on a different release.
+    """
+    cap_op, cap_version = cap
+    op, version = required
+    if op == ">=":
+        return cap_op in (">=", ">") and cap_version >= version
+    if op == "<=":
+        return cap_op in ("<=", "<") and cap_version <= version
+    if op == ">":
+        if cap_op == ">" and cap_version == version:
+            return True
+        return cap_op in (">=", ">") and _release_cmp(cap_version, version) > 0
+    if op == "<":
+        if cap_op == "<" and cap_version == version:
+            return True
+        return cap_op in ("<=", "<") and _release_cmp(cap_version, version) < 0
+    return False
+
+
+def _cap_within(cap_bounds: List[Bound], exclusion: SpecifierSet) -> bool:
+    """True when the cap is provably a subset of one exclusion rule's version set."""
+    required = _single_bounds(exclusion, allow_not_equal=True)
+    if not required:
+        return False
+    for op, version in required:
+        options = [("<", version), (">", version)] if op == "!=" else [(op, version)]
+        if not any(_bound_implies(bound, option) for option in options for bound in cap_bounds):
+            return False
+    return True
+
+
+def _constraint_fully_excluded(specifier: SpecifierSet, applicable: List[Requirement]) -> bool:
+    """True when every version the cap allows is rejected by an exclusion rule.
+
+    Coverage must be proven from the bounds: the cap has to fit inside one exclusion
+    rule. Anything that cannot be proven (gaps between two rules, wildcards) is kept.
+    """
+    if not specifier:
+        return False
+    if any(not rule.specifier for rule in applicable):
+        return True
+    cap_bounds = _single_bounds(specifier, allow_not_equal=False)
+    if not cap_bounds:
+        return False
+    return any(_cap_within(cap_bounds, rule.specifier) for rule in applicable if rule.specifier)
 
 
 def _constraints_without_excluded_pins(
@@ -266,7 +374,7 @@ def _constraints_without_excluded_pins(
     branch: str,
     exclude_rules: Optional[ExcludeRequirements],
 ) -> List[str]:
-    """Drop caps that pin a version the exclude list rejects. Keep every other cap."""
+    """Drop caps covered by versioned exclusions, retaining caps for excluded packages."""
     if exclude_rules is None:
         return list(lines)
     platform = get_current_platform()
@@ -283,9 +391,16 @@ def _constraints_without_excluded_pins(
                 kept.append(line)
                 continue
         applicable = applicable_exclusion_rules(parsed.name, platform, python_version, exclude_rules)
+        if any(not rule.specifier for rule in applicable):
+            # Wheel exclusion does not remove transitive dependencies from pip's solve.
+            kept.append(line)
+            continue
         version = _exact_version(parsed.specifier)
         if version is not None and _version_is_excluded(version, applicable):
             print_color(f"-- drop excluded constraint pin {parsed}", Fore.YELLOW)
+            continue
+        if _constraint_fully_excluded(parsed.specifier, applicable):
+            print_color(f"-- drop excluded constraint cap {parsed}", Fore.YELLOW)
             continue
         kept.append(line)
     return kept

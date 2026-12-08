@@ -1,10 +1,11 @@
 #!/bin/bash
 
+set -e
+
 arch=$(uname -m)
 
-# PyGObject needs build dependecies https://pygobject.readthedocs.io/en/latest/getting_started.html
-brew install pygobject3 gtk4 gobject-introspection
-
+# No Homebrew GTK/PyGObject stack: no ESP-IDF branch requires PyGObject on macOS, and on
+# Intel Homebrew builds gtk4's dependencies (LLVM, Rust, ...) from source for hours.
 
 # Only MacOS x86_64 additional dependencies
 if [ "$arch" == "x86_64" ]; then

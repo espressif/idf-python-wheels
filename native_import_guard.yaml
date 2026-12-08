@@ -49,8 +49,18 @@ packages:
   - package_name: argon2-cffi
     imports:
       - import argon2
+  # cryptography 50+ declares typing-extensions for Python < 3.11, and 51 imports it from
+  # cryptography.x509. Installs use --no-deps; on 3.10 nothing else in the test image
+  # provides it (setuptools-scm only needs it below 3.10).
   - package_name: cryptography
     imports:
+      - |
+        import subprocess, sys
+        if sys.version_info < (3, 11):
+            subprocess.check_call([
+                sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
+                "-q", "--no-deps", "typing-extensions>=4.13.2",
+            ])
       - |
         try:
             from cryptography.hazmat.bindings._rust import openssl as _openssl
@@ -100,3 +110,8 @@ packages:
   - package_name: pycryptodome
     imports:
       - from Crypto.Cipher import AES
+  # top_level.txt lists PyISAPI_loader first, which is isapi/PyISAPI_loader.dll, not a module.
+  - package_name: pywin32
+    imports:
+      - import pywintypes
+      - import win32api
