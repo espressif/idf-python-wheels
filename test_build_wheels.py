@@ -37,11 +37,14 @@ from _helper_functions import get_no_binary_args
 from _helper_functions import macos_intel_cryptography_rebuild_instead_of_find_links_skip
 from _helper_functions import merge_requirements
 from _helper_functions import parse_cpython_interpreter_tag
+from _helper_functions import pypi_pinned_release_is_pure_python
 from _helper_functions import pypi_requires_python_preflight_skip
 from _helper_functions import remove_find_links_wheels_for_package
 from build_wheels import _add_into_requirements
 from build_wheels import _download_branch_constraints
+from build_wheels import _force_interpreter_no_binary_args
 from build_wheels import _pin_markers_for_other_interpreters
+from build_wheels import build_one
 from build_wheels import collect_idf_inputs
 from build_wheels import constraint_requirements_for_sdist
 from build_wheels import exclude_from_requirements
@@ -856,8 +859,15 @@ class TestShouldExcludeWheelS3(unittest.TestCase):
     def test_pydantic_core_below_the_version_floor_still_flagged(self):
         self.assertTrue(self._flagged("pydantic_core-2.27.2-cp314-cp314-win_amd64.whl"))
 
-    def test_build_rule_still_skips_pydantic_core_sdist_on_windows_314(self):
-        self.assertTrue(self.is_excluded("pydantic-core", "2.41.5", "windows", "3.14", self.rules))
+    def test_pydantic_core_past_the_version_floor_is_built_on_314(self):
+        self.assertFalse(self.is_excluded("pydantic-core", "2.41.5", "windows", "3.14", self.rules))
+        self.assertFalse(self.is_excluded("pydantic-core", "2.41.5", "macos", "3.14", self.rules))
+        self.assertTrue(self.is_excluded("pydantic-core", "2.27.2", "windows", "3.14", self.rules))
+
+    def test_windows_curses_excluded_only_from_315(self):
+        self.assertFalse(self.is_excluded("windows-curses", "2.4.2", "windows", "3.14", self.rules))
+        self.assertTrue(self.is_excluded("windows-curses", "2.4.2", "windows", "3.15", self.rules))
+        self.assertFalse(self.is_excluded("windows-curses", "2.4.2", "linux", "3.15", self.rules))
 
     def test_pygobject_linux_still_flagged(self):
         self.assertTrue(self._flagged("pygobject-3.48.2-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"))
@@ -1077,6 +1087,37 @@ def _marker_env(python_version: str) -> Dict[str, str]:
 
 
 class TestExcludedConstraintPins(unittest.TestCase):
+    def test_whole_package_exclusion_keeps_constraints_for_transitive_dependencies(self):
+        rules = ExcludeRequirements({Requirement("esptool")})
+        constraints = ["esptool~=4.14", "esptool==4.14.0", "requests<3"]
+        self.assertEqual(
+            _constraints_without_excluded_pins(constraints, "release/v5.3", rules),
+            constraints,
+        )
+
+    def test_branch_resolvers_keep_esptool_cap_without_readding_excluded_root(self):
+        branches = [
+            {
+                "branch": "release/v5.3",
+                "requirements": ["esp-coredump", "esptool"],
+                "constraints": ["esptool~=4.14", "cryptography<43"],
+            }
+        ]
+        rules = ExcludeRequirements({Requirement("esptool")})
+        for resolver in (resolve_branches, resolve_branch_subset):
+            with self.subTest(resolver=resolver.__name__):
+                with patch(
+                    "idf_branch_resolve._resolve_lines", return_value={Requirement("esp-coredump==1.18.1")}
+                ) as solve:
+                    if resolver is resolve_branches:
+                        resolver(branches, rules)
+                    else:
+                        resolver(branches, branches[0]["requirements"], rules)
+                requirements, constraints, _ = solve.call_args.args
+                self.assertEqual(requirements, ["esp-coredump"])
+                self.assertIn("esptool~=4.14", constraints)
+                self.assertIn("cryptography<43", constraints)
+
     def test_exact_constraint_pin_is_skipped_and_other_caps_remain(self):
         rules = ExcludeRequirements({Requirement("gdbgui==0.13.2.0")})
         requirements = _requirements_for_resolution(
@@ -1092,6 +1133,32 @@ class TestExcludedConstraintPins(unittest.TestCase):
         )
         self.assertEqual(requirements, ["requests"])
         self.assertEqual(constraints, ["requests<3"])
+
+    def test_drops_caps_that_only_allow_excluded_versions(self):
+        rules = ExcludeRequirements({Requirement("dbus-python<1.3")})
+        with patch("idf_branch_resolve.get_current_platform", return_value="linux_x86_64"):
+            with patch("idf_branch_resolve._current_python", return_value="3.15"):
+                kept = _constraints_without_excluded_pins(
+                    [
+                        'dbus-python<1.3; python_version > "3.10"',
+                        "dbus-python<=1.2.18",
+                        "dbus-python<=1.5.1",
+                        "requests<3",
+                    ],
+                    "release/v5.3",
+                    rules,
+                )
+        self.assertNotIn('dbus-python<1.3; python_version > "3.10"', kept)
+        self.assertNotIn("dbus-python<=1.2.18", kept)
+        self.assertIn("dbus-python<=1.5.1", kept)
+        self.assertIn("requests<3", kept)
+
+    def test_keeps_cap_when_probe_cannot_see_inside_it(self):
+        rules = ExcludeRequirements({Requirement("pkg==9")})
+        with patch("idf_branch_resolve.get_current_platform", return_value="linux_x86_64"):
+            with patch("idf_branch_resolve._current_python", return_value="3.15"):
+                kept = _constraints_without_excluded_pins(["pkg>1.0,<1.0.1"], "release/v5.3", rules)
+        self.assertEqual([Requirement(line) for line in kept], [Requirement("pkg>1.0,<1.0.1")])
 
 
 class TestRangeExclusionAlternatives(unittest.TestCase):
@@ -1560,6 +1627,39 @@ class TestForceInterpreterBinarySkip(unittest.TestCase):
     def test_requests_not_in_skip_set(self):
         self.assertFalse(force_interpreter_skip_package(canonicalize_name("requests")))
 
+    @patch("build_wheels.platform.system", return_value="Linux")
+    @patch("build_wheels.pypi_pinned_release_is_pure_python", return_value=True)
+    def test_force_interpreter_keeps_pure_python_wheel(self, _pure, _system):
+        args = _force_interpreter_no_binary_args(Requirement("annotated-doc==0.0.7"), True)
+        self.assertEqual(args, [])
+
+    @patch("build_wheels.platform.system", return_value="Linux")
+    @patch("build_wheels.pypi_pinned_release_is_pure_python", return_value=False)
+    def test_force_interpreter_still_rebuilds_native_packages(self, _pure, _system):
+        args = _force_interpreter_no_binary_args(Requirement("greenlet==3.1.0"), True)
+        self.assertEqual(args, ["--no-binary", "greenlet"])
+
+    def test_pypi_pure_python_requires_only_none_any_wheels(self):
+        payload = {
+            "releases": {
+                "0.0.7": [
+                    {"packagetype": "bdist_wheel", "filename": "annotated_doc-0.0.7-py3-none-any.whl"},
+                    {"packagetype": "sdist", "filename": "annotated_doc-0.0.7.tar.gz"},
+                ],
+                "1.0.0": [
+                    {"packagetype": "bdist_wheel", "filename": "annotated_doc-1.0.0-py3-none-any.whl"},
+                    {
+                        "packagetype": "bdist_wheel",
+                        "filename": "annotated_doc-1.0.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+                    },
+                ],
+            }
+        }
+        with patch("_helper_functions.fetch_pypi_project_json", return_value=payload):
+            self.assertTrue(pypi_pinned_release_is_pure_python("annotated-doc", "0.0.7"))
+            self.assertFalse(pypi_pinned_release_is_pure_python("annotated-doc", "1.0.0"))
+            self.assertFalse(pypi_pinned_release_is_pure_python("annotated-doc", "9.9.9"))
+
     def test_find_links_superseded_obsolete_cryptography_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
             links = Path(tmp)
@@ -1739,6 +1839,12 @@ class TestPipWheelOrMirrorSuccess(unittest.TestCase):
         self.assertFalse(pip_wheel_or_mirror_success("cffi==1.17.1", 1))
         mock_mirror.assert_called_once()
 
+    @patch("wheel_compat_policy.mirror_pypi_manylinux228_wheel", return_value=True)
+    def test_mirror_flag_skips_a_second_download(self, mock_mirror):
+        self.assertTrue(pip_wheel_or_mirror_success("cffi==2.1.1", 0, mirror=False))
+        self.assertFalse(pip_wheel_or_mirror_success("cffi==2.1.1", 1, mirror=False))
+        mock_mirror.assert_not_called()
+
 
 class TestMirrorPypiManylinux228(unittest.TestCase):
     @patch("subprocess.run")
@@ -1750,6 +1856,44 @@ class TestMirrorPypiManylinux228(unittest.TestCase):
         cmd = mock_run.call_args[0][0]
         self.assertIn("download", cmd)
         self.assertIn("manylinux_2_28_x86_64", cmd)
+
+    @patch("subprocess.run")
+    @patch("platform.machine", return_value="x86_64")
+    @patch("platform.system", return_value="Linux")
+    def test_falls_back_to_older_manylinux_when_228_is_unpublished(self, _sys, _machine, mock_run):
+        fail = type("R", (), {"returncode": 1, "stdout": b"", "stderr": b"none"})()
+        ok = type("R", (), {"returncode": 0, "stdout": b"", "stderr": b""})()
+        mock_run.side_effect = [fail, fail, ok]
+        self.assertTrue(mirror_pypi_manylinux228_wheel("cffi==2.1.1"))
+        platforms = []
+        for call in mock_run.call_args_list:
+            cmd = call[0][0]
+            platforms.append(cmd[cmd.index("--platform") + 1])
+        self.assertEqual(platforms[:2], ["manylinux_2_28_x86_64", "manylinux_2_28_x86_64"])
+        self.assertEqual(platforms[2], "manylinux_2_17_x86_64")
+
+    @patch("build_wheels.pypi_requires_python_preflight_skip", return_value=(False, ""))
+    @patch("build_wheels.bounded_pin_without_find_links_skip", return_value=(False, ""))
+    @patch("build_wheels.find_links_wheel_build_skip", return_value=(False, ""))
+    @patch("build_wheels.mirror_pypi_manylinux228_wheel", return_value=True)
+    @patch("build_wheels.run_pip_wheel")
+    def test_published_manylinux_wheel_skips_the_source_build(self, mock_pip, mock_mirror, _skip, _bounded, _preflight):
+        self.assertEqual(build_one("cffi==2.1.1"), "succeeded")
+        mock_mirror.assert_called_once()
+        mock_pip.assert_not_called()
+
+    @patch("build_wheels.pypi_requires_python_preflight_skip", return_value=(False, ""))
+    @patch("build_wheels.bounded_pin_without_find_links_skip", return_value=(False, ""))
+    @patch("build_wheels.find_links_wheel_build_skip", return_value=(False, ""))
+    @patch("build_wheels.mirror_pypi_manylinux228_wheel", return_value=False)
+    @patch("build_wheels.run_pip_wheel")
+    def test_source_build_runs_once_when_no_manylinux_wheel_exists(
+        self, mock_pip, mock_mirror, _skip, _bounded, _preflight
+    ):
+        mock_pip.return_value = SimpleNamespace(returncode=0, stdout=b"built", stderr=b"")
+        self.assertEqual(build_one("cffi==2.1.1"), "succeeded")
+        mock_mirror.assert_called_once()
+        mock_pip.assert_called_once()
 
     @patch("subprocess.run")
     @patch("platform.machine", return_value="aarch64")

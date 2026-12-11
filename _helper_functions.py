@@ -338,6 +338,42 @@ def fetch_pypi_project_json(project_name: str, timeout: float = 20.0) -> Optiona
     return data
 
 
+def pypi_pinned_release_is_pure_python(project_name: str, version: str) -> bool:
+    """True when this exact release publishes only ``py*-none-any`` wheels.
+
+    Unknown or sdist-only releases return False so a source build is still attempted.
+    """
+    data = fetch_pypi_project_json(project_name)
+    if not data:
+        return False
+    releases = data.get("releases") or {}
+    files = releases.get(version)
+    if files is None:
+        try:
+            wanted = Version(version)
+        except InvalidVersion:
+            return False
+        for key, value in releases.items():
+            try:
+                if Version(key) == wanted:
+                    files = value
+                    break
+            except InvalidVersion:
+                continue
+    wheels = [item for item in files or [] if str(item.get("packagetype") or "") == "bdist_wheel"]
+    if not wheels:
+        return False
+    for item in wheels:
+        filename = str(item.get("filename") or "")
+        try:
+            _name, _version, _build, tags = parse_wheel_filename(filename)
+        except InvalidWheelFilename:
+            return False
+        if not tags or any(tag.abi != "none" or tag.platform != "any" for tag in tags):
+            return False
+    return True
+
+
 def matching_release_version_strings(req: Requirement) -> Optional[List[str]]:
     """List PyPI release version strings that satisfy ``req.specifier``, newest first.
 
@@ -1157,9 +1193,7 @@ def should_exclude_wheel_s3(
     An exact ``cpXY`` wheel is checked for that Python only.
 
     An empty-specifier rule is ignored for this check when a versioned upper bound
-    for the same package and Python already allows the wheel version. That keeps a
-    binary wheel such as ``pydantic_core>=2.35`` on macOS/Windows 3.14, while the
-    build-time rule that skips the sdist stays in ``exclude_list.yaml``.
+    for the same package and Python already allows the wheel version.
 
     Args:
         wheel_name: The wheel filename

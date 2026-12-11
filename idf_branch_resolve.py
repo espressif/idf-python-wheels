@@ -27,6 +27,8 @@ from packaging.markers import UndefinedEnvironmentName
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion
+from packaging.version import Version
 
 from _helper_functions import canonical_requirement_lines
 from _helper_functions import get_current_platform
@@ -261,12 +263,56 @@ def _fully_excluded(requirement: Requirement, constraints: List[Requirement], ap
     return version is not None and _version_is_excluded(version, applicable)
 
 
+def _probe_versions(*specifiers: SpecifierSet) -> List[Version]:
+    """Versions on and beside every bound, used to see whether a cap is fully excluded."""
+    probes = [Version("0"), Version("9999")]
+    for specifier in specifiers:
+        for item in specifier:
+            try:
+                bound = Version(item.version)
+            except InvalidVersion:
+                continue
+            probes.append(bound)
+            release = list(bound.release) or [0]
+            below = release[:]
+            below[-1] = max(0, below[-1] - 1)
+            probes.append(Version(".".join(str(part) for part in below)))
+            above = release[:]
+            above[-1] += 1
+            probes.append(Version(".".join(str(part) for part in above)))
+            probes.append(Version(".".join(str(part) for part in (*bound.release, 1))))
+    unique: List[Version] = []
+    for probe in probes:
+        if probe not in unique:
+            unique.append(probe)
+    return unique
+
+
+def _constraint_fully_excluded(specifier: SpecifierSet, applicable: List[Requirement]) -> bool:
+    """True when every version the cap allows is rejected by an exclusion rule.
+
+    A cap with no specifier does not limit the solve. When no probe lands inside the
+    cap, coverage is not proven and the cap is kept.
+    """
+    if not specifier:
+        return False
+    if any(not rule.specifier for rule in applicable):
+        return True
+    exclusions = [rule.specifier for rule in applicable if rule.specifier]
+    if not exclusions:
+        return False
+    inside = [probe for probe in _probe_versions(specifier, *exclusions) if specifier.contains(probe, prereleases=True)]
+    if not inside:
+        return False
+    return all(any(exclusion.contains(probe, prereleases=True) for exclusion in exclusions) for probe in inside)
+
+
 def _constraints_without_excluded_pins(
     lines: List[str],
     branch: str,
     exclude_rules: Optional[ExcludeRequirements],
 ) -> List[str]:
-    """Drop caps that pin a version the exclude list rejects. Keep every other cap."""
+    """Drop caps covered by versioned exclusions, retaining caps for excluded packages."""
     if exclude_rules is None:
         return list(lines)
     platform = get_current_platform()
@@ -283,9 +329,16 @@ def _constraints_without_excluded_pins(
                 kept.append(line)
                 continue
         applicable = applicable_exclusion_rules(parsed.name, platform, python_version, exclude_rules)
+        if any(not rule.specifier for rule in applicable):
+            # Wheel exclusion does not remove transitive dependencies from pip's solve.
+            kept.append(line)
+            continue
         version = _exact_version(parsed.specifier)
         if version is not None and _version_is_excluded(version, applicable):
             print_color(f"-- drop excluded constraint pin {parsed}", Fore.YELLOW)
+            continue
+        if _constraint_fully_excluded(parsed.specifier, applicable):
+            print_color(f"-- drop excluded constraint cap {parsed}", Fore.YELLOW)
             continue
         kept.append(line)
     return kept

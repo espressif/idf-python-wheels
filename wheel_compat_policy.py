@@ -149,6 +149,7 @@ def run_pip_wheel(
     fallback = without_only_binary_all(cmd)
     if fallback is None:
         return out
+    fallback = [arg for arg in fallback if arg != "--no-build-isolation"]
     print_color(
         f"-- retry {requirement} without --only-binary :all: (no binary wheel for this requirement or a dependency)",
         Fore.YELLOW,
@@ -503,42 +504,54 @@ def mirror_pypi_manylinux228_wheel(
     cp_abi = f"cp{py_major}{py_minor}"
     abi_candidates = [cp_abi, "abi3"] if cp_abi != "abi3" else ["abi3"]
 
-    for abi in abi_candidates:
-        out = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "download",
-                download_line,
-                "--only-binary",
-                ":all:",
-                "--dest",
-                str(dest),
-                "--no-deps",
-                "--platform",
-                pip_platform,
-                "--python-version",
-                f"{py_major}.{py_minor}",
-                "--implementation",
-                "cp",
-                "--abi",
-                abi,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if out.stdout:
-            print(out.stdout.decode("utf-8", errors="replace"))
-        if out.returncode == 0:
-            print_color(
-                f"-- mirrored {pip_platform} wheel for {download_line} from PyPI (abi={abi}; older glibc consumers)",
-                Fore.YELLOW,
-            )
-            _prune_mirrored_manylinux228_ci_builds(req, wheel_dir=dest)
-            return True
+    # Prefer glibc 2.28. cffi and brotli publish manylinux_2_17 instead, which still
+    # runs on Ubuntu 20.04. Older perennial tags are aliases of these (manylinux2014
+    # is manylinux_2_17), so they are not queried again.
+    mirror_platforms = [pip_platform]
+    if pip_platform.endswith("_x86_64"):
+        mirror_platforms.extend(["manylinux_2_17_x86_64", "manylinux_2_12_x86_64", "manylinux_2_5_x86_64"])
+    elif pip_platform.endswith("_aarch64"):
+        mirror_platforms.append("manylinux_2_17_aarch64")
 
-    if out.stderr:
+    out = None
+    for mirror_platform in mirror_platforms:
+        for abi in abi_candidates:
+            out = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "download",
+                    download_line,
+                    "--only-binary",
+                    ":all:",
+                    "--dest",
+                    str(dest),
+                    "--no-deps",
+                    "--platform",
+                    mirror_platform,
+                    "--python-version",
+                    f"{py_major}.{py_minor}",
+                    "--implementation",
+                    "cp",
+                    "--abi",
+                    abi,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if out.stdout:
+                print(out.stdout.decode("utf-8", errors="replace"))
+            if out.returncode == 0:
+                print_color(
+                    f"-- mirrored {mirror_platform} wheel for {download_line} from PyPI "
+                    f"(abi={abi}; older glibc consumers)",
+                    Fore.YELLOW,
+                )
+                _prune_mirrored_manylinux228_ci_builds(req, wheel_dir=dest)
+                return True
+
+    if out is not None and out.stderr:
         print_color(out.stderr.decode("utf-8", errors="replace"), Fore.YELLOW)
     print_color(
         f"-- could not mirror {pip_platform} wheel for {download_line} from PyPI",
@@ -556,12 +569,18 @@ def pip_wheel_or_mirror_success(
     pip_returncode: int,
     *,
     wheel_dir: Path | str = DEFAULT_WHEEL_DIR,
+    mirror: bool = True,
 ) -> bool:
-    """True when ``pip wheel`` succeeded or a PyPI ``manylinux_2_28`` mirror was fetched."""
+    """True when ``pip wheel`` succeeded or a PyPI manylinux mirror was fetched.
+
+    ``mirror=False`` records the pip result only. ``build_one`` downloads the mirror
+    before compiling, and a second download would repeat that request.
+    """
     if pip_returncode == 0:
-        mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
+        if mirror:
+            mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
         prune_ci_macos_newer_than_pypi_mirror(wheel_dir=wheel_dir)
         return True
-    mirrored = mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
+    mirrored = mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir) if mirror else False
     prune_ci_macos_newer_than_pypi_mirror(wheel_dir=wheel_dir)
     return mirrored

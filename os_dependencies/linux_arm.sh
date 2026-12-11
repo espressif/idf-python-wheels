@@ -11,7 +11,14 @@ apt-get install -y -q --no-install-recommends awscli || \
     python3 -m pip install --break-system-packages awscli 2>/dev/null || \
     python3 -m pip install awscli 2>/dev/null || true
 
-apt-get install -y cmake build-essential
+# Bullseye apt cmake is 3.18. Legacy Docker jobs source linux_armv7_bullseye_cmake.sh
+# first and install one PyPI manylinux_2_31 cmake; do not add the apt package as well.
+. /etc/os-release
+if [ "${VERSION_CODENAME:-}" = "bullseye" ]; then
+  apt-get install -y build-essential
+else
+  apt-get install -y cmake build-essential
+fi
 
 # PyGObject needs build dependencies https://pygobject.readthedocs.io/en/latest/getting_started.html
 # Install both dev packages (for building) and runtime libraries (for auditwheel repair)
