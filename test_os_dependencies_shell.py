@@ -77,5 +77,41 @@ class TestLinuxArmDependencies(unittest.TestCase):
         self.assertRegex(lines[0], r"python3-dev\s*\|\|")
 
 
+@unittest.skipUnless(shutil.which("bash"), "Bash is required")
+class TestMacosDependencies(unittest.TestCase):
+    def _run_setup(self, arch: str, openssl_exit: int = 0) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(ROOT / "os_dependencies" / "macos.sh", root / "macos.sh")
+            (root / "macos_openssl4_intel.sh").write_text(
+                f'echo "OpenSSL setup"\nreturn {openssl_exit}\n', encoding="utf-8"
+            )
+            return subprocess.run(
+                [
+                    str(shutil.which("bash")),
+                    "-c",
+                    'uname() { echo "$TEST_ARCH"; }; brew() { echo "brew $*"; }; source ./macos.sh; echo done',
+                    "./macos.sh",
+                ],
+                cwd=root,
+                env=dict(os.environ, TEST_ARCH=arch),
+                capture_output=True,
+                text=True,
+            )
+
+    def test_installs_no_homebrew_gtk_and_only_intel_runs_openssl(self) -> None:
+        for arch in ("x86_64", "arm64"):
+            with self.subTest(arch=arch):
+                result = self._run_setup(arch)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("brew install", result.stdout)
+                self.assertEqual("OpenSSL setup" in result.stdout, arch == "x86_64")
+
+    def test_openssl_failure_stops_setup(self) -> None:
+        result = self._run_setup("x86_64", openssl_exit=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("done", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

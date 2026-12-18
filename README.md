@@ -115,6 +115,8 @@ This would mean: "From assembled **main requirements** exclude `pyserial` with v
 
 From the example above is clear that the `platform` could be left out (because all main platforms are specified) so the options `platform` or `version` or `python` are optional, one of them or both can be not specified and the key can be erased. When only `package_name` is given the package will be excluded from **main requirements**.
 
+Whole-package exclusions remove direct resolver inputs and wheel builds, but retain ESP-IDF constraints for transitive dependencies. For example, esptool is not built as a wheel, but if esp-coredump requires it, the branch's esptool constraint still applies. Versioned exclusions can relax constraints that allow only excluded versions.
+
 ### PyPI `Requires-Python` preflight
 
 Before running `pip wheel`, the build scripts can query the [PyPI JSON API](https://docs.pypi.org/api/json/) so that **no release** matching the requirement’s **version specifier** (including `==`, `~=`, and ranges such as `>=x,<y`) is installable on the **current interpreter** according to each candidate release’s **`Requires-Python`** metadata. In that case the requirement is **skipped** (with a log line) instead of invoking pip, which avoids noisy failures such as “No matching distribution found” when pip hides incompatible versions.
@@ -132,7 +134,7 @@ This complements **`exclude_list.yaml`**: the YAML still expresses **platform**,
 
 Wheel builds still honor **`exclude_list.yaml`** on each CI platform. [`emit_sdist_requirements.py`](./emit_sdist_requirements.py) unions over every supported platform and Python version: if a package has **no buildable wheel path for at least one** such environment (after exclude merging), it is listed in **`sdist_requirements.txt`** and published as an **sdist** (`.tar.gz`, `.zip`, and other formats pip may fetch) on [https://dl.espressif.com/pypi](https://dl.espressif.com/pypi). Pip can then fall back to the sdist when no compatible wheel exists for the current environment (for example a dependency excluded only on Windows).
 
-- [`build_wheels.py`](./build_wheels.py) assembles the full IDF dependency tree, then [`emit_sdist_requirements.py`](./emit_sdist_requirements.py) computes **`sdist_requirements.txt`** (union over all platforms).
+- [`build_wheels.py`](./build_wheels.py) assembles the full IDF dependency tree, then [`emit_sdist_requirements.py`](./emit_sdist_requirements.py) computes **`sdist_requirements.txt`** (union over all platforms). Exact pins whose PyPI release has no sdist (for example `windows-curses==2.4.2`) are left out with a warning, because there is nothing to publish and `download_sdists.py` would fail on them.
 - [`download_sdists.py`](./download_sdists.py) fetches those sdists from PyPI during upload; [`upload_wheels.py`](./upload_wheels.py) and [`create_index_pages.py`](./create_index_pages.py) place them under `pypi/<project>/` next to wheels (PEP 503 simple repository layout).
 - Per-project **`index.html`** pages include **`data-requires-python`** on every wheel and sdist link ([Simple Repository API](https://packaging.python.org/en/latest/specifications/simple-repository-api/#html-form), PEP 503 HTML metadata). Values come from PyPI’s **`Requires-Python`** field. Pip 8.2+ reads this attribute and ignores incompatible artifacts before download.
 - **Sdist upload guard:** [`upload_wheels.py`](./upload_wheels.py) uploads sdists only when they appear in **`sdist_requirements.txt`** (present in full **platforms-dispatch** bundle uploads). Ad-hoc **defined-wheels** uploads without that file skip sdists so accidental `pip wheel` tarballs do not reach S3.
@@ -171,7 +173,7 @@ The syntax can be also converted into a sentence: "For assembled **main requirem
 
 
 ### native_import_guard.yaml
-File for **native import checks** after wheels are installed in CI ([`test_wheels_install.py`](./test_wheels_install.py), all test-wheels-install runners). It does not change the requirements list.
+File for **native import checks** after wheels are installed in CI ([`test_wheels_install.py`](./test_wheels_install.py), all test-wheels-install runners). It does not change the requirements list. All wheels are installed (with `--no-deps`) before any probe runs, so runtime dependencies are present; when a package has several versions, each one is reinstalled right before its probe.
 
 The syntax matches [`exclude_list.yaml`](./exclude_list.yaml) / [`include_list.yaml`](./include_list.yaml): “After installing the wheel for `package_name` (on `platform`, for `python`, at `version`), run `imports` — or `skip` — and fail CI if import crashes or errors.”
 
@@ -231,6 +233,8 @@ Mitigations in this repo:
 - The repair workflow merges repaired artifacts using **per-artifact subdirectories**, then runs [`check_wheel_collisions.py`](./check_wheel_collisions.py) to **fail CI** only if the same `*.whl` basename appears with **different contents** under **both** `wheels-repaired-linux-armv7` and `wheels-repaired-linux-armv7legacy` **and** the wheel is not a pure universal (`platform` tag `any` only; those ZIPs can legitimately differ between lineages). Legacy stays on Bullseye and is not built for Python 3.14+, which has no Bullseye image. Other duplicate basenames across macOS runners or pure-Python wheels are expected and are ignored, before flattening for tests/upload.
 
 ### macOS Intel (x86_64) and cryptography
+
+[`os_dependencies/macos.sh`](./os_dependencies/macos.sh) does not install the Homebrew PyGObject/GTK stack, because no ESP-IDF branch requires PyGObject on macOS. Homebrew no longer supplies Intel bottles, so that unused stack compiled LLVM and other dependencies from source and could exhaust the job's six-hour limit. If PyGObject returns to the requirements, its macOS build fails visibly instead. Intel OpenSSL setup still runs.
 
 [cryptography 49.0.0](https://cryptography.io/en/49.0.0/changelog/) **removed macOS x86_64 wheels** and builds official binaries against **OpenSSL 4.0.1**. A default sdist build on Intel Mac CI links against Homebrew **openssl@3**, which breaks frozen apps (PyInstaller `Symbol not found: _SSL_get0_group_name` — see [esptool CI example](https://github.com/espressif/esptool/actions/runs/27710893196/job/81971357657)). That is an **OpenSSL linkage** issue, not a PyInstaller version pin.
 

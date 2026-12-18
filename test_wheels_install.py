@@ -14,7 +14,7 @@ platform are deleted from ``downloaded_wheels`` so CI ``wheels-tested-*`` artifa
 do not carry wheels for other Python versions. CI downloads ``wheels-repaired-<arch>``
 per matrix row (not the full merge) so ARMv7 vs ARMv7 Legacy binaries are not mixed.
 
-After ``pip install``, :func:`_run_native_import_probes` applies
+After all wheels are installed, :func:`_run_native_import_probes` applies
 ``native_import_guard.yaml`` (custom imports, skip filters, and default
 ``import <top_level>`` when ``probe_unlisted`` is true) so wheels that
 install cleanly but fail at load time (OpenSSL / SIGABRT) fail CI before upload.
@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 
+from collections import Counter
 from pathlib import Path
 
 from colorama import Fore
@@ -99,10 +100,56 @@ def _should_skip_native_import_probe(dist_name: str) -> bool:
     return _armv7_skip_cryptography_native_probe(dist_name)
 
 
+def _probe_output_lines(msg: str, head: int = 2, tail: int = 6) -> list[str]:
+    """Traceback start and end; the exception message is on the last lines."""
+    lines = msg.splitlines()
+    if len(lines) <= head + tail:
+        return lines
+    return [*lines[:head], f"... ({len(lines) - head - tail} lines omitted)", *lines[-tail:]]
+
+
+def _probe_installed_wheel(wheel_path: Path, config, *, reinstall: bool = False) -> tuple[bool | None, str]:
+    """Probe one installed wheel. Returns ``None`` when no probe applies, else ``(ok, output)``.
+
+    ``reinstall`` puts this exact wheel back first, for distributions with several versions:
+    the install pass leaves only the last one in site-packages.
+    """
+    parsed = parse_wheel_name(wheel_path.name)
+    if not parsed:
+        return None, ""
+    stmts = resolve_native_import_statements(wheel_path, config=config)
+    if stmts is None:
+        return None, ""
+    if _should_skip_native_import_probe(parsed[0]):
+        print_color(
+            f"-- skip {wheel_path.name} (native import probe skipped on this platform)",
+            Fore.YELLOW,
+        )
+        return None, ""
+    if reinstall:
+        installed, error = install_wheel(wheel_path)
+        if not installed:
+            print_color(f"-- {wheel_path.name} (reinstall before probe failed)", Fore.RED)
+            return False, f"reinstall before probe failed: {error}"
+    ok, msg = run_import_probes(stmts)
+    if ok:
+        print_color(f"-- {wheel_path.name}", Fore.GREEN)
+        for line in msg.splitlines():
+            print(f"   {line}")
+        return True, msg
+    print_color(f"-- {wheel_path.name}", Fore.RED)
+    for line in _probe_output_lines(msg):
+        print(f"   {line}")
+    wheel_path.unlink(missing_ok=True)
+    return False, msg or "native import probe failed"
+
+
 def _run_native_import_probes(installed_wheels: list[Path]) -> tuple[int, list[tuple[str, str]]]:
     """Import native extensions after install; catch load-time ABI/OpenSSL mismatches.
 
-    Resolution is ``native_import_guard.yaml`` (custom imports, skip filters,
+    Runs after every wheel is installed, so runtime dependencies installed with
+    ``--no-deps`` (typing-extensions, greenlet, ...) are present. Resolution is
+    ``native_import_guard.yaml`` (custom imports, skip filters,
     ``probe_unlisted`` default ``import <top_level>``).
     """
     config = load_native_import_guard()
@@ -111,35 +158,21 @@ def _run_native_import_probes(installed_wheels: list[Path]) -> tuple[int, list[t
     if not installed_wheels:
         return native_failed, failed_wheels
 
+    dist_names = [parsed[0] if parsed else "" for parsed in map(parse_wheel_name, (p.name for p in installed_wheels))]
+    versions_per_dist = Counter(name for name in dist_names if name)
+    # Keep each distribution's wheels together, in install order. Filenames sort by case
+    # (``MarkupSafe-2.1.5`` before ``attrs``, ``markupsafe-3.0.4`` after it), and a reinstalled
+    # older version must not stay active while other packages are probed. After the last
+    # wheel of a group, site-packages again holds the version the install pass left.
+    order = sorted(range(len(installed_wheels)), key=lambda index: (dist_names[index], index))
     print_color("---------- NATIVE IMPORT PROBES ----------")
-    for wheel_path in installed_wheels:
-        parsed = parse_wheel_name(wheel_path.name)
-        if not parsed:
-            continue
-        stmts = resolve_native_import_statements(wheel_path, config=config)
-        if stmts is None:
-            continue
-        if _should_skip_native_import_probe(parsed[0]):
-            print_color(
-                f"-- skip {wheel_path.name} (native import probe skipped on this platform)",
-                Fore.YELLOW,
-            )
-            continue
-        ok, msg = run_import_probes(stmts)
-        if ok:
-            print_color(f"-- {wheel_path.name}", Fore.GREEN)
-            if msg:
-                for line in msg.splitlines():
-                    print(f"   {line}")
-        else:
-            err = msg or "native import probe failed"
+    for index in order:
+        wheel_path = installed_wheels[index]
+        reinstall = bool(dist_names[index]) and versions_per_dist[dist_names[index]] > 1
+        ok, msg = _probe_installed_wheel(wheel_path, config, reinstall=reinstall)
+        if ok is False:
             native_failed += 1
-            failed_wheels.append((wheel_path.name, err))
-            print_color(f"-- {wheel_path.name}", Fore.RED)
-            if msg:
-                for line in msg.splitlines()[:8]:
-                    print(f"   {line}")
-            wheel_path.unlink(missing_ok=True)
+            failed_wheels.append((wheel_path.name, msg))
     print_color("---------- END NATIVE IMPORT PROBES ----------")
     if native_failed:
         print_color(f"Native import failures: {native_failed}", Fore.RED)
@@ -374,6 +407,9 @@ def main() -> int:
     deleted_wheels = []
     installed_wheels: list[Path] = []
 
+    # Install everything first: installs use --no-deps, so a probe run right after one
+    # install can miss a runtime dependency that sorts later (cryptography needs
+    # typing-extensions on 3.10, gevent needs greenlet).
     print_color("---------- INSTALL WHEELS ----------")
 
     for wheel_path in wheels_to_install:

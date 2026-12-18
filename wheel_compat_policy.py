@@ -149,6 +149,7 @@ def run_pip_wheel(
     fallback = without_only_binary_all(cmd)
     if fallback is None:
         return out
+    fallback = [arg for arg in fallback if arg != "--no-build-isolation"]
     print_color(
         f"-- retry {requirement} without --only-binary :all: (no binary wheel for this requirement or a dependency)",
         Fore.YELLOW,
@@ -302,9 +303,26 @@ def pip_wheel_invocation_args(
     return args
 
 
-def _wheel_has_manylinux_228_tag(wheel_name: str) -> bool:
-    """True when the wheel filename includes a ``manylinux_2_28`` platform tag."""
-    return (2, 28) in manylinux_glibc_tags_in_name(wheel_name)
+_LEGACY_MANYLINUX_GLIBC = {"1": (2, 5), "2010": (2, 12), "2014": (2, 17)}
+_LEGACY_MANYLINUX_TAG = re.compile(r"manylinux(1|2010|2014)_")
+
+
+def _manylinux_glibc_levels(wheel_name: str) -> list[tuple[int, int]]:
+    """glibc levels of every manylinux tag, including ``manylinux1/2010/2014`` aliases."""
+    levels = manylinux_glibc_tags_in_name(wheel_name)
+    levels.extend(_LEGACY_MANYLINUX_GLIBC[alias] for alias in _LEGACY_MANYLINUX_TAG.findall(wheel_name))
+    return levels
+
+
+def _wheel_runs_on_glibc_228(wheel_name: str) -> bool:
+    """True when a manylinux tag allows glibc 2.28: a PyPI mirror (``2_28``, ``2_17``, ...)."""
+    levels = _manylinux_glibc_levels(wheel_name)
+    return bool(levels) and min(levels) <= (2, 28)
+
+
+def _wheel_needs_newer_glibc(wheel_name: str) -> bool:
+    """True for manylinux wheels that cannot install on glibc 2.28 (CI ``2_34`` builds)."""
+    return bool(_manylinux_glibc_levels(wheel_name)) and not _wheel_runs_on_glibc_228(wheel_name)
 
 
 def _requirement_exact_version(req: Requirement) -> str | None:
@@ -316,8 +334,8 @@ def _requirement_exact_version(req: Requirement) -> str | None:
 
 
 def _wheel_highest_manylinux_glibc(wheel_name: str) -> tuple[int, int] | None:
-    """Return the highest ``manylinux_M_N`` glibc tag embedded in a wheel filename."""
-    tags = manylinux_glibc_tags_in_name(wheel_name)
+    """Return the highest manylinux glibc level embedded in a wheel filename."""
+    tags = _manylinux_glibc_levels(wheel_name)
     return max(tags) if tags else None
 
 
@@ -343,16 +361,18 @@ def prune_ci_manylinux_newer_than_228(
         if not parsed or parsed[0] != canonical or parsed[1] != version:
             continue
         candidates.append(path)
-    mirrors = [path for path in candidates if _wheel_has_manylinux_228_tag(path.name)]
+    mirrors = [path for path in candidates if _wheel_runs_on_glibc_228(path.name)]
+    if not mirrors:
+        return 0
     removed = 0
     for path in candidates:
         glibc = _wheel_highest_manylinux_glibc(path.name)
-        if glibc is None or glibc <= (2, 28) or _wheel_has_manylinux_228_tag(path.name):
+        if glibc is None or not _wheel_needs_newer_glibc(path.name):
             continue
-        if mirrors and not any(_wheels_compete_for_same_cpython(path.name, mirror.name) for mirror in mirrors):
+        if not any(_wheels_compete_for_same_cpython(path.name, mirror.name) for mirror in mirrors):
             continue
         print_color(
-            f"-- removed {path.name} (CI manylinux_{glibc[0]}_{glibc[1]}; PyPI 2_28 mirror kept)",
+            f"-- removed {path.name} (CI manylinux_{glibc[0]}_{glibc[1]}; PyPI mirror kept)",
             Fore.YELLOW,
         )
         path.unlink(missing_ok=True)
@@ -386,18 +406,18 @@ def prune_ci_manylinux_newer_than_228_when_228_mirror_present(
 
     removed = 0
     for (dist, version), paths in by_dist_version.items():
-        mirrors = [path for path in paths if _wheel_has_manylinux_228_tag(path.name)]
+        mirrors = [path for path in paths if _wheel_runs_on_glibc_228(path.name)]
         if not mirrors:
             continue
         for path in paths:
             glibc = _wheel_highest_manylinux_glibc(path.name)
-            if glibc is None or glibc <= (2, 28) or _wheel_has_manylinux_228_tag(path.name):
+            if glibc is None or not _wheel_needs_newer_glibc(path.name):
                 continue
             if not any(_wheels_compete_for_same_cpython(path.name, mirror.name) for mirror in mirrors):
                 continue
             print_color(
                 f"-- removed {path.name} (manylinux_{glibc[0]}_{glibc[1]}; "
-                f"keeping manylinux_2_28 for {dist}=={version})",
+                f"keeping glibc <= 2.28 wheel for {dist}=={version})",
                 Fore.YELLOW,
             )
             path.unlink(missing_ok=True)
@@ -416,7 +436,7 @@ def should_skip_linux_auditwheel_for_pypi_mirror(wheel_name: str) -> bool:
     if machine not in ("x86_64", "amd64", "aarch64", "arm64"):
         return False
     parsed = parse_wheel_name(wheel_name)
-    if not parsed or not _wheel_has_manylinux_228_tag(wheel_name):
+    if not parsed or not _wheel_runs_on_glibc_228(wheel_name):
         return False
     if parsed[0] in _KEEP_PYPI_MANYLINUX_228:
         return True
@@ -431,7 +451,7 @@ def _mirrored_manylinux228_version(package_name: str, wheel_dir: Path) -> str | 
         parsed = parse_wheel_name(path.name)
         if not parsed or parsed[0] != canonical:
             continue
-        if _wheel_has_manylinux_228_tag(path.name):
+        if _wheel_runs_on_glibc_228(path.name):
             return parsed[1]
     return None
 
@@ -503,42 +523,56 @@ def mirror_pypi_manylinux228_wheel(
     cp_abi = f"cp{py_major}{py_minor}"
     abi_candidates = [cp_abi, "abi3"] if cp_abi != "abi3" else ["abi3"]
 
-    for abi in abi_candidates:
-        out = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "download",
-                download_line,
-                "--only-binary",
-                ":all:",
-                "--dest",
-                str(dest),
-                "--no-deps",
-                "--platform",
-                pip_platform,
-                "--python-version",
-                f"{py_major}.{py_minor}",
-                "--implementation",
-                "cp",
-                "--abi",
-                abi,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+    # Prefer glibc 2.28. cffi and brotli publish manylinux_2_17 instead, which still
+    # runs on Ubuntu 20.04. pip does not expand perennial --platform values into the
+    # legacy aliases, so manylinux2014 is queried last; pip expands it to 2010 and 1.
+    mirror_platforms = [pip_platform]
+    if pip_platform.endswith("_x86_64"):
+        mirror_platforms.extend(
+            ["manylinux_2_17_x86_64", "manylinux_2_12_x86_64", "manylinux_2_5_x86_64", "manylinux2014_x86_64"]
         )
-        if out.stdout:
-            print(out.stdout.decode("utf-8", errors="replace"))
-        if out.returncode == 0:
-            print_color(
-                f"-- mirrored {pip_platform} wheel for {download_line} from PyPI (abi={abi}; older glibc consumers)",
-                Fore.YELLOW,
-            )
-            _prune_mirrored_manylinux228_ci_builds(req, wheel_dir=dest)
-            return True
+    elif pip_platform.endswith("_aarch64"):
+        mirror_platforms.extend(["manylinux_2_17_aarch64", "manylinux2014_aarch64"])
 
-    if out.stderr:
+    out = None
+    for mirror_platform in mirror_platforms:
+        for abi in abi_candidates:
+            out = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "download",
+                    download_line,
+                    "--only-binary",
+                    ":all:",
+                    "--dest",
+                    str(dest),
+                    "--no-deps",
+                    "--platform",
+                    mirror_platform,
+                    "--python-version",
+                    f"{py_major}.{py_minor}",
+                    "--implementation",
+                    "cp",
+                    "--abi",
+                    abi,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if out.stdout:
+                print(out.stdout.decode("utf-8", errors="replace"))
+            if out.returncode == 0:
+                print_color(
+                    f"-- mirrored {mirror_platform} wheel for {download_line} from PyPI "
+                    f"(abi={abi}; older glibc consumers)",
+                    Fore.YELLOW,
+                )
+                _prune_mirrored_manylinux228_ci_builds(req, wheel_dir=dest)
+                return True
+
+    if out is not None and out.stderr:
         print_color(out.stderr.decode("utf-8", errors="replace"), Fore.YELLOW)
     print_color(
         f"-- could not mirror {pip_platform} wheel for {download_line} from PyPI",
@@ -556,12 +590,18 @@ def pip_wheel_or_mirror_success(
     pip_returncode: int,
     *,
     wheel_dir: Path | str = DEFAULT_WHEEL_DIR,
+    mirror: bool = True,
 ) -> bool:
-    """True when ``pip wheel`` succeeded or a PyPI ``manylinux_2_28`` mirror was fetched."""
+    """True when ``pip wheel`` succeeded or a PyPI manylinux mirror was fetched.
+
+    ``mirror=False`` records the pip result only. ``build_one`` downloads the mirror
+    before compiling, and a second download would repeat that request.
+    """
     if pip_returncode == 0:
-        mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
+        if mirror:
+            mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
         prune_ci_macos_newer_than_pypi_mirror(wheel_dir=wheel_dir)
         return True
-    mirrored = mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir)
+    mirrored = mirror_pypi_manylinux228_wheel(requirement_line, wheel_dir=wheel_dir) if mirror else False
     prune_ci_macos_newer_than_pypi_mirror(wheel_dir=wheel_dir)
     return mirrored

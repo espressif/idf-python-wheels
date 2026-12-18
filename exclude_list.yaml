@@ -47,16 +47,18 @@
 - package_name: 'pygobject'
   platform: ['linux_armv7']
 
-# gevent==1.5.0 can not be build with Python > 3.8 on Windows
+# gevent<2.0 (1.4.0, 1.5.0) can not be built with Python > 3.8 on Windows (Cython long type error)
 - package_name: 'gevent'
-  version: '==1.5.0'
+  version: '<2.0'
   platform: ['win32']
   python: '>3.8'
 
-# gdbgui==0.13.2.0 requires gevent<2.0 which fails to build on all platforms
-# gevent 1.5.0 has Cython compatibility issues (long type removed in Python 3)
+# Every gdbgui release before 0.15 requires gevent<2.0. gevent 1.5.0 is binary-incompatible with
+# greenlet>=1.0 (the version ESP-IDF constraints resolve), so excluding only 0.13.2.0 let pip fall
+# back to 0.13.1.2 with a gevent that fails to import (greenlet.greenlet size changed).
+# gevent 1.4.0/1.5.0 also fail to build with Python > 3.8 on Windows (Cython long type error).
 - package_name: 'gdbgui'
-  version: '==0.13.2.0'
+  version: '<0.15.0.0'
 
 # Pillow 9.5.0 is incompatible with Python 3.13+ (setup.py __version__ extraction fails)
 - package_name: 'Pillow'
@@ -74,18 +76,21 @@
   version: '==0.2.8'
   python: '>=3.13'
 
-# tree-sitter versions are not supported by all Python versions
+# tree-sitter / tree-sitter-c above 0.22.0 require Python >= 3.9.
+# Python 3.9 uses ESP-IDF's tested pins (tree-sitter<=0.23.2, tree-sitter-c<=0.23.6). Capping it
+# at 0.22.0 selected tree-sitter 0.22.0, whose sdist omits tree_sitter/binding/types.h.
 # https://pypi.org/project/tree-sitter/
 - package_name: 'tree-sitter'
   version: '>0.22.0'
-  python: ['==3.8', '==3.9']
+  python: '==3.8'
 # https://pypi.org/project/tree-sitter-c/
 - package_name: 'tree-sitter-c'
   version: '>0.22.0'
-  python: ['==3.8', '==3.9']
-# ARMv7 Linux can't build tree-sitter-c with Python 3.8
-- package_name: 'tree-sitter-c'
   python: '==3.8'
+# tree-sitter-c has no linux_armv7l wheel on PyPI or piwheels, and its sdists omit
+# src/tree_sitter/parser.h. ARMv7 3.8 and 3.9 use the existing cp38-abi3 wheel on the index.
+- package_name: 'tree-sitter-c'
+  python: ['==3.8', '==3.9']
   platform: ['linux_armv7']
 
 # ARMv7 Linux can't build cryptography with Python 3.8
@@ -96,38 +101,32 @@
 # Esptool wheels many times are faulty. Mostly because it installs "esptool.py" which collides with the package name.
 - package_name: 'esptool'
 
-# pytest-embedded-xxx is not supported by some older Pythons
+# pytest-embedded-xxx >=2.0.0 requires Python >=3.10 (1.19.0 still supports Python >=3.7)
 # https://pypi.org/project/pytest-embedded-idf/#history
 - package_name: 'pytest-embedded-idf'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-jtag'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-qemu'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 - package_name: 'pytest-embedded-serial-esp'
-  version: '>1.17.0'
+  version: '>=2.0.0'
   python: ['==3.8', '==3.9']
 
-# windows_curses does not support Python 3.14
+# windows-curses 2.4.2 publishes cp314 wheels. Python 3.15 has no wheel and no sdist.
 # https://pypi.org/project/windows-curses/
-# https://github.com/zephyrproject-rtos/windows-curses/issues/76
 - package_name: 'windows_curses'
   platform: ['win32']
-  python: '>=3.14'
+  python: '>=3.15'
 
 # pydantic_core supports Python 3.14 from version >= 2.35.0 (pyo3 compatibility)
 # https://pypi.org/project/pydantic_core/#history
 - package_name: 'pydantic_core'
   version: '<2.35.0'
   python: '>=3.14'
-
-# pydantic_core: maturin sdist on CPython 3.14 + macOS/Windows fails in CI (PyO3 limited API); Linux 3.14 still built
-- package_name: 'pydantic_core'
-  platform: ['darwin', 'win32']
-  python: '==3.14'
 
 # rpds_py supports Python 3.14 from version >= 0.26.0 (pyo3 compatibility)
 # https://pypi.org/project/rpds-py/#history
@@ -156,3 +155,11 @@
 # https://pypi.org/project/mcp/
 - package_name: 'mcp'
   python: ['==3.8', '==3.9']
+
+# windows-curses 2.4.2 ships wheels only up to cp314 and no sdist. esp-idf-kconfig 2.0.2-3.10.0
+# depend on it on Windows, so they cannot install on Python 3.15 (ESP-IDF v5.x allows only 2.x).
+# 3.11.0+ dropped the dependency; ESP-IDF v6 resolves to those.
+- package_name: 'esp-idf-kconfig'
+  version: '<3.11.0'
+  platform: ['win32']
+  python: '>=3.15'

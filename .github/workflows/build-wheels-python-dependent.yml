@@ -214,6 +214,7 @@ jobs:
               set -e
               python --version
               source os_dependencies/linux_armv7_docker_prepare.sh
+              source os_dependencies/linux_armv7_bullseye_cmake.sh
               # Install pip packages without cache to reduce memory usage
               python -m pip install --no-cache-dir --upgrade pip
               python -m pip install --no-cache-dir -r build_requirements.txt
@@ -260,4 +261,12 @@ jobs:
           name: wheels-download-directory-${{ matrix.arch }}-${{ matrix.python-version }}
           if-no-files-found: ignore
           path: ./downloaded_wheels
+          retention-days: 1
+
+      - name: Upload resolved pins for sdist aggregation
+        uses: actions/upload-artifact@v7
+        with:
+          name: resolved-pins-dependent-${{ matrix.arch }}-${{ matrix.python-version }}
+          if-no-files-found: ignore
+          path: ./resolved_pins.txt
           retention-days: 1
